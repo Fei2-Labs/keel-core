@@ -32,6 +32,20 @@ python3 scripts/chat.py example-alpha-launch
 - **CLI scripts** — power-user fallback, automation-friendly
 - **Scheduler** — auto-generate morning briefings and weekly reports
 
+## MCP server
+
+`python3 mcp_server.py` serves the PM tools over stdio (Kiro CLI), unchanged.
+
+`python3 mcp_http.py` serves the same tools over Streamable HTTP at `/mcp` (for the MCP hub and ChatGPT):
+
+```bash
+KEEL_MCP_TOKEN=<at least 32 characters> KEEL_MCP_HOST=<bind address> KEEL_MCP_PORT=18735 python3 mcp_http.py
+```
+
+Every request needs `Authorization: Bearer <KEEL_MCP_TOKEN>` (401 otherwise; failed attempts are rate-limited).
+The server refuses to start without a token. Run one process only. Optional `KEEL_MCP_ALLOWED_HOSTS` limits the
+Host header. Keep it on loopback or a private network (for example Tailscale); do not publish it to the internet.
+
 ## Data Directory
 
 Keel stores user data (projects, episodes, access stats) outside the repo:

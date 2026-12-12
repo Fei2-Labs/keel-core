@@ -6,7 +6,7 @@ python-docx>=1.1
 fastapi>=0.115
 uvicorn>=0.34
 python-multipart>=0.0.18
-mcp>=1.0
+mcp>=1.9,<2
 
 rich>=13.0
 prompt_toolkit>=3.0
