@@ -54,7 +54,7 @@ def run_tui(runtime, project: str | None = None):
             break
 
         # Slash commands
-        if raw.startswith("/"):
+        if raw.startswith("/") and raw != "/approve":  # /approve resumes the agent, so it streams like a task
             if raw == "/help":
                 console.print(Panel(_HELP, title="Commands", border_style="dim", expand=False))
                 continue
@@ -83,7 +83,7 @@ def run_tui(runtime, project: str | None = None):
             continue
 
         # Agent task
-        query = f"[project:{project}] {raw}" if project else raw
+        query = f"[project:{project}] {raw}" if project and raw != "/approve" else raw
         console.print(f"[dim]{'─' * 40}[/dim]")
         output_queue = runtime.put_task(query, source="user")
         renderer.show_spinner()
