@@ -44,10 +44,14 @@ Keel — a file-steered LLM system for project managers.
 ## LLM Providers
 
 Priority order in `load_clients_from_env()`:
-1. **Kiro ACP** — auto-detects `kiro-cli` on PATH, JSON-RPC over stdin/stdout
+1. **Kiro ACP** — auto-detects `kiro-cli` on PATH, JSON-RPC over stdin/stdout (`core/kiro_acp.py`)
 2. **Anthropic** — `ANTHROPIC_API_KEY` env var
 3. **OpenAI** — `OPENAI_API_KEY` env var
 4. **EchoBackend** — test fallback (always present)
+
+Anthropic, OpenAI and Echo run on the shared `fei2_agent_core.llm` providers. Kiro ACP has no
+core equivalent, so Keel keeps it as an `LLMProvider` of its own. The `*Backend` classes in
+`core/llm_client.py` only adapt Keel's message/tool shape onto a provider.
 
 ## Memory Architecture (Karpathy LLM Wiki)
 
