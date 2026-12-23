@@ -49,6 +49,7 @@ from .sessions import (
     save_session,
 )
 from .skills import skills_prompt_section
+from .memory_store import default_store
 from .telemetry import CostRecorder, EvidenceRecorder, JsonlCostSink, JsonlEvidenceLog
 from .tools_registry import load_tools_schema, summarize_tools
 
@@ -152,6 +153,7 @@ class Runtime:
         self.handler: HarnessHandler | None = None
         self.verbose = True
         self.tools_schema = load_tools_schema()
+        self.memory = default_store()
         self.session_id = f"{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:4]}"
         self.cost = CostRecorder(JsonlCostSink(DATA_ROOT / "events" / "cost.jsonl"), self.session_id)
         self.evidence = EvidenceRecorder(JsonlEvidenceLog(DATA_ROOT / "events" / "evidence.jsonl"), self.session_id)

@@ -116,6 +116,16 @@ memory/
     └── freshness-policy.md
 ```
 
+### Memory behind the core interface
+
+`core/memory_store.py` implements `fei2_agent_core.MemoryStore` over these same files; the layout and
+layer content are unchanged and the memory tools (`search_memory`, `get_global_memory`,
+`append_episode`) still work as before. Global scope (`WORKSPACE`/`global`) = L0–L3, the wiki and
+project-less episodes; project scope (`PROJECT`/`<slug>`) = that project's episodes and `projects/<slug>/`
+text files. Layer and project files are read-only records; `put` appends one episode line (with the
+record's scope, provenance, visibility and idempotency key under `record`) and never edits a layer file.
+`Runtime.memory` holds the store.
+
 ## PM Tools
 
 | Tool | Purpose | Output |
