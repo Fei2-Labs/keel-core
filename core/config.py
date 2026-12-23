@@ -67,6 +67,12 @@ def set_model_routing(tier: str, model: str | None) -> dict[str, str | None]:
     return {**DEFAULT_MODEL_TIERS, **routing}
 
 
+def get_approval_config() -> dict:
+    """The `approval` object of the user config: `thresholds`, `tiers`, `write_roots` (all optional)."""
+    cfg = load_config().get("approval")
+    return cfg if isinstance(cfg, dict) else {}
+
+
 def initialize(data_dir: str | Path, copy_example: bool = True, folder_template: str = "") -> dict:
     from shutil import copytree
 

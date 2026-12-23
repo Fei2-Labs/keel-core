@@ -21,6 +21,8 @@ _SLASH_HELP = """Slash commands:
   /sessions                 List saved sessions.
   /working                  Show current working memory slots.
   /llms / /llm N            List or switch LLM clients.
+  /approve                  Allow the action(s) held for approval, once.
+  /deny                     Drop the action(s) held for approval.
   /role [name]              List roles or select the active one (default: orchestrator).
   /tools                    Show available tool schemas.
   /mcp                      Show MCP server status.
@@ -28,6 +30,7 @@ _SLASH_HELP = """Slash commands:
   /help                     This message."""
 
 from .agent_loop import agent_runner_loop
+from .approval import build_gate
 from .config import get_model_routing, set_model_routing
 from .crystallize import should_crystallize, crystallize, match_skill_for_query
 from .handler import HarnessHandler
@@ -139,6 +142,7 @@ class Runtime:
         self.stop_sig = False
         self.llm_no = 0
         self.role_id = DEFAULT_ROLE
+        self.gate = build_gate()
         self.inc_out = False
         self.handler: HarnessHandler | None = None
         self.verbose = True
@@ -249,6 +253,19 @@ class Runtime:
             else:
                 self.role_id = wanted
                 output_queue.put({"done": f"Active role: {wanted} (applies from the next message)", "source": "system"})
+            return None
+
+        if text == "/approve":
+            held = self.gate.approve_pending()
+            if not held:
+                output_queue.put({"done": "Nothing is waiting for approval.", "source": "system"})
+                return None
+            steps = "\n\n".join(h.retry for h in held)
+            return "[System] The user approved the held action(s). Perform exactly the following now, then continue the original task:\n\n" + steps
+
+        if text == "/deny":
+            count = self.gate.deny_pending()
+            output_queue.put({"done": f"Dropped {count} held action(s)." if count else "Nothing is waiting for approval.", "source": "system"})
             return None
 
         if text == "/working":
@@ -364,6 +381,7 @@ class Runtime:
             source = task["source"]
             output_queue = task["output"]
             self.is_running = True
+            self.gate.start_task()
             self.history.append(f"[USER] {raw_query.replace(chr(10), ' ')[:200]}")
             system_prompt = get_system_prompt(self.role_id) + getattr(self.client.backend, "extra_sys_prompt", "")
             # Recall crystallized skills that match this query
@@ -396,7 +414,7 @@ class Runtime:
                         last = len(full)
                 if self.inc_out and last < len(full):
                     output_queue.put({"next": full[last:], "source": source})
-                output_queue.put({"done": full, "source": source})
+                output_queue.put({"done": full + handler.status_footer(), "source": source})
                 self.history = handler.history_info
                 if handler.errors:
                     outcome = "partial" if handler.tools_used else "failure"
@@ -426,6 +444,7 @@ class Runtime:
                     errors=handler.errors + [f"{type(exc).__name__}: {exc}"],
                 )
             finally:
+                self.gate.end_task()
                 self.is_running = False
                 self.stop_sig = False
                 self.task_queue.task_done()

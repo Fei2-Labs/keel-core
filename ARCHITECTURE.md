@@ -68,6 +68,13 @@ title = first heading, mission = first paragraph); the file body is the role tex
 appends the active role's text to the system prompt after `steering/SYSTEM.md`. `orchestrator`
 is the default; `/role <name>` switches it for the session.
 
+## Approval
+
+`core/approval.py` routes every tool call through `fei2_agent_core.decide_approval` (tiers `auto` /
+`notify_after` / `approve_before`). A call that needs approval does not run: it is parked, the loop
+stops with Keel's `ask_user` interruption, and `/approve` lets the next task run exactly that call once.
+The tier of each tool and the config keys are in `steering/policies.md`.
+
 ## Memory Architecture (Karpathy LLM Wiki)
 
 ```

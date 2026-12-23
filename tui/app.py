@@ -15,6 +15,7 @@ _HELP = """\
 [cyan]/clear[/]       Clear screen
 [cyan]/quit[/]        Exit
 [cyan]/llms[/]        List LLM backends
+[cyan]/approve[/]     Allow the held action once ([cyan]/deny[/] drops it)
 [cyan]/role[/]        List roles or select one
 [cyan]/tools[/]       List available tools
 [cyan]/models[/]      Show model routing
