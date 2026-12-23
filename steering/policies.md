@@ -31,7 +31,7 @@ Every tool call is checked by `core/approval.py` through `fei2_agent_core.decide
 
 - The data dir is `~/Keel` (or `KEEL_DATA_DIR` / `data_dir` in the config). Add more trusted write locations with `approval.write_roots`.
 - **Keel's own code is never a trusted write target**, wherever the data dir is. The install/source tree (including a repo checkout used as the data dir, where only `projects/`, `memory/`, `skills/`, `events/` and `temp/` stay data), `~/.config/keel` (config, API token), the Python prefix / site-packages and any `.git` are `approve_before` for every write tool.
-- `/pending` prints the complete payload of every held action (full code; target path and full content; a diff for patches; `{{file:…}}` references expanded) with a hash. The prompt only previews the first 160 characters and says when it truncated.
+- `/pending` prints the complete payload of every held action (full code; target path and full content; a diff for patches; `{{file:…}}` references expanded) with a hash. Control and invisible characters (ESC, bidi overrides, zero-width, tag characters) are shown as `⟦U+XXXX⟧` and markup is never interpreted, so nothing can hide what will run. The prompt only previews the first 160 characters and says when it truncated.
 - `/approve <id>` allows exactly that held action (the id is random and appears only in the approval prompt; same tool and same code / path / content) once, for the next task only. A bare `/approve` approves nothing, and only a person (CLI/TUI, or the authenticated desktop app) can approve — not a subagent or scheduled task. A changed request needs a new approval.
 - Config (`~/.config/keel/config.json`), all keys optional:
 

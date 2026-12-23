@@ -4,11 +4,14 @@ from __future__ import annotations
 import re
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.status import Status
 from rich.syntax import Syntax
 from rich.text import Text
 from rich.theme import Theme
+
+from core.approval import visible_text
 
 KEEL_THEME = Theme({
     "keel.agent": "bright_white",
@@ -63,7 +66,7 @@ class TuiRenderer:
     def render_chunk(self, chunk: str):
         """Process streaming chunk — buffer until newlines, then render lines."""
         self.hide_spinner()
-        self._line_buf += chunk
+        self._line_buf += visible_text(chunk)  # model/tool text: no ESC, bidi or zero-width tricks reach the terminal
         while "\n" in self._line_buf:
             line, self._line_buf = self._line_buf.split("\n", 1)
             self._render_line(line)
@@ -106,9 +109,9 @@ class TuiRenderer:
             tool_name = (m.group(1) or m.group(2) or "tool").strip().strip("`")
             args_text = m.group(3) or ""
             if self.compact:
-                self.console.print(f"  [keel.tool]⚡ {tool_name}[/] [keel.tool.args]{args_text[:80]}[/]")
+                self.console.print(f"  [keel.tool]⚡ {escape(tool_name)}[/] [keel.tool.args]{escape(args_text[:80])}[/]")
             else:
-                self.console.print(f"  [keel.tool]🛠️  {tool_name}[/] [keel.tool.args]{args_text[:100]}[/]")
+                self.console.print(f"  [keel.tool]🛠️  {escape(tool_name)}[/] [keel.tool.args]{escape(args_text[:100])}[/]")
             return
 
         # Result indicators
@@ -116,13 +119,13 @@ class TuiRenderer:
         if m:
             icon, msg = m.group(1), m.group(2)
             style = {"✅": "keel.success", "❌": "keel.error", "⚠️": "keel.warning"}.get(icon, "")
-            self.console.print(f"[{style}]{icon} {msg}[/]")
+            self.console.print(f"[{style}]{icon} {escape(msg)}[/]")
             return
 
         # Heading
         m = _HEADING_RE.match(stripped)
         if m:
-            self.console.print(f"[keel.heading]{m.group(2)}[/]")
+            self.console.print(f"[keel.heading]{escape(m.group(2))}[/]")
             return
 
         # Empty line

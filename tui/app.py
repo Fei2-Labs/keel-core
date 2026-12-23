@@ -5,6 +5,9 @@ import re
 
 from rich.console import Console
 from rich.panel import Panel
+from rich.text import Text
+
+from core.approval import visible_text
 
 from .input import get_user_input, make_session
 from .renderer import TuiRenderer
@@ -23,6 +26,11 @@ _HELP = """\
 [cyan]/mcp[/]         Show MCP server status
 [cyan]/onboarding[/]  Rerun setup wizard
 [cyan]/doctor[/]      Check for errors"""
+
+
+def print_output(console: Console, text: str) -> None:
+    """Show runtime output literally: no markup, and no control / invisible characters."""
+    console.print(Text(visible_text(text)), highlight=False)
 
 
 def run_tui(runtime, project: str | None = None):
@@ -80,7 +88,7 @@ def run_tui(runtime, project: str | None = None):
             output_queue = runtime.put_task(raw, source="user")
             item = output_queue.get(timeout=30)
             if "done" in item:
-                console.print(item["done"])
+                print_output(console, item["done"])
             continue
 
         # Agent task

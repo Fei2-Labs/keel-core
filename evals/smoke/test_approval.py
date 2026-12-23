@@ -512,5 +512,95 @@ class HumanSeesWhatRunsTests(ApprovalTestCase):
         self.assertIn("EXPANDED-LINE", next(iter(handler.gate.pending.values())).describe())
 
 
+class NothingIsHiddenFromTheApproverTests(ApprovalTestCase):
+    TRICKS = {
+        "[conceal]": "[conceal]hidden[/conceal]",
+        "\x1b": "\x1b[8m", "\u202e": "\u202e", "\u2066": "\u2066", "\u200b": "\u200b", "\u200d": "\u200d",
+        "\U000e0041": "\U000e0041", "\r": "\r", "\ufeff": "\ufeff",
+    }
+
+    def code(self):
+        return "print('ok')\n# " + " ".join(self.TRICKS.values()) + "\nprint('end')"
+
+    def hold(self):
+        from core.runtime import Runtime
+
+        runtime = Runtime()
+        runtime.gate = ApprovalGate(make_policy(self.data))
+        runtime.evidence = None
+        handler = HarnessHandler(runtime, history=[], cwd=self.data / "scratch")
+        _, outcome = self.call(handler, "code_run", {"type": "python", "code": self.code()})
+        out: queue.Queue = queue.Queue()
+        runtime._handle_slash("/pending", out)
+        return outcome.data["data"]["question"], out.get_nowait()["done"], handler.status_footer()
+
+    def test_pending_prompt_and_footer_show_every_character_literally(self):
+        for shown in self.hold():
+            for raw in ("\x1b", "\u202e", "\u2066", "\u200b", "\u200d", "\U000e0041", "\r", "\ufeff"):
+                self.assertNotIn(raw, shown, repr(raw))
+        _, pending, _ = self.hold()
+        for marker in ("[conceal]hidden[/conceal]", "⟦U+001B⟧[8m", "⟦U+202E⟧", "⟦U+2066⟧", "⟦U+200B⟧", "⟦U+200D⟧", "⟦U+E0041⟧", "⟦U+000D⟧", "⟦U+FEFF⟧"):
+            self.assertIn(marker, pending)
+
+    def test_what_runs_is_unchanged_by_the_display_escaping(self):
+        handler = self.handler()
+        self.call(handler, "code_run", {"type": "python", "code": self.code()})
+        held = next(iter(handler.gate.pending.values()))
+        self.assertIn(self.code(), held.retry)  # the model is told the exact bytes; only the human view is escaped
+        handler.gate.approve([held.id])
+        self.call(handler, "code_run", {"type": "python", "code": self.code()})
+        self.assertEqual(self.code_calls, [(self.code(), "python")])
+
+    def test_paths_and_labels_are_escaped_too(self):
+        handler = self.handler()
+        self.call(handler, "file_write", {"path": str(self.outside / "a\u202eb.md")}, content="<file_content>x</file_content>")
+        held = next(iter(handler.gate.pending.values()))
+        self.assertNotIn("\u202e", held.describe() + held.summary)
+        self.assertIn("⟦U+202E⟧", held.summary)
+
+    def test_plain_text_keeps_newlines_tabs_and_cjk(self):
+        from core.approval import visible_text
+
+        self.assertEqual(visible_text("a\tb\n你好 é ✓"), "a\tb\n你好 é ✓")
+
+
+class TuiPrintsApprovalTextLiterallyTests(unittest.TestCase):
+    def console(self):
+        import io
+
+        from rich.console import Console
+
+        from tui.renderer import KEEL_THEME
+
+        buffer = io.StringIO()
+        return Console(file=buffer, force_terminal=True, width=300, theme=KEEL_THEME, highlight=False), buffer
+
+    def test_slash_output_is_printed_as_text_not_markup(self):
+        from tui.app import print_output
+
+        console, buffer = self.console()
+        print_output(console, "code: [conceal]hidden[/conceal] \x1b[8m [TRUNCATED: showing 160 of 5,000 chars; /pending shows all]")
+        out = buffer.getvalue()
+        self.assertIn("[conceal]hidden[/conceal]", out)
+        self.assertIn("[TRUNCATED: showing 160 of 5,000 chars; /pending shows all]", out)
+        self.assertNotIn("\x1b", out)  # unstyled text: not even Rich's own codes, let alone a model's
+
+    def test_streamed_lines_never_interpret_model_text_as_markup_or_terminal_codes(self):
+        from tui.renderer import TuiRenderer
+
+        console, buffer = self.console()
+        renderer = TuiRenderer(console)
+        renderer.render_chunk("🛠️ code_run({\"code\": \"[conceal]x[/conceal]\u202e\"})\n")
+        renderer.render_chunk("## [conceal]heading[/conceal]\n")
+        renderer.render_chunk("❌ [conceal]failed[/conceal] \x1b[8m\n")
+        renderer.render_chunk("[Approval] code_run: [conceal]p[/conceal]\n")
+        renderer.flush()
+        out = buffer.getvalue()
+        self.assertNotIn("\x1b[8m", out)
+        self.assertNotIn("\u202e", out)
+        for literal in ("[conceal]x[/conceal]", "[conceal]heading[/conceal]", "[conceal]failed[/conceal]", "[conceal]p[/conceal]", "⟦U+202E⟧", "⟦U+001B⟧"):
+            self.assertIn(literal, out)
+
+
 if __name__ == "__main__":
     unittest.main()

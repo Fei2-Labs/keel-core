@@ -21,6 +21,7 @@ import json
 import secrets
 import site
 import sys
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -153,12 +154,26 @@ class ApprovalPolicy:
         return Verdict(tool, str(getattr(tier, "value", tier)), decision, fingerprint)
 
 
+def visible_text(text: str) -> str:
+    """`text` with every control and invisible character shown as `⟦U+XXXX⟧` (newline and tab stay).
+
+    Model-supplied code and paths are shown to a human who is asked to approve them: an ESC sequence
+    (conceal / cursor moves), a bidi override or a zero-width character must not be able to hide or
+    reorder what will run. Covers control (Cc), format (Cf: bidi, zero-width, tag characters,
+    BOM, soft hyphen) and line/paragraph separator characters.
+    """
+    return "".join(
+        ch if ch in "\n\t" or unicodedata.category(ch) not in ("Cc", "Cf", "Zl", "Zp") else f"⟦U+{ord(ch):04X}⟧"
+        for ch in text
+    )
+
+
 def preview(text: str, limit: int = PREVIEW_CHARS) -> str:
     """The start of `text`, with an explicit marker when it is cut (never a silent truncation)."""
     flat = text.strip().replace("\n", " ")
     if len(text) <= limit:
         return flat
-    return f"{flat[:limit]} …[TRUNCATED: showing {limit} of {len(text):,} chars; /pending shows all]"
+    return f"{flat[:limit]} …⟦TRUNCATED: showing {limit} of {len(text):,} chars; /pending shows all⟧"
 
 
 @dataclass
@@ -171,16 +186,21 @@ class ApprovalDetails:
     label: str = ""  # the action without its content preview, for the after-the-fact notice
 
     @classmethod
+    def _shown(cls, material: str, summary: str, retry: str, payload: str, label: str) -> "ApprovalDetails":
+        """What the human reads is made visible; `material` and `retry` stay exact."""
+        return cls(material, visible_text(summary), retry, visible_text(payload), visible_text(label))
+
+    @classmethod
     def build(cls, tool: str, args: dict, *, code: str = "", code_type: str = "", cwd: str = "", path: str = "", mode: str = "", content: str = "") -> "ApprovalDetails":
         if tool == "code_run":
             payload = f"tool: code_run\ntype: {code_type}\ncwd: {cwd}\nlength: {len(code):,} chars\n--- code ---\n{code}"
             retry = f"Call code_run with type={code_type}, cwd={cwd} and this exact code:\n```{code_type}\n{code}\n```"
-            return cls(f"{code_type}\0{cwd}\0{code}", f"code_run ({code_type}) in {cwd}: {preview(code)}", retry, payload, f"code_run ({code_type}) in {cwd}")
+            return cls._shown(f"{code_type}\0{cwd}\0{code}", f"code_run ({code_type}) in {cwd}: {preview(code)}", retry, payload, f"code_run ({code_type}) in {cwd}")
         if tool == "file_write":
             size = len(content.encode("utf-8"))
             payload = f"tool: file_write\npath: {path}\nmode: {mode}\nlength: {size:,} bytes\n--- content ---\n{content}"
             retry = f"Call file_write with path={path} and mode={mode}, and put this exact content in <file_content> tags:\n<file_content>\n{content}\n</file_content>"
-            return cls(f"{path}\0{mode}\0{content}", f"file_write ({mode}) {path} ({size:,} bytes): {preview(content)}", retry, payload, f"file_write ({mode}) {path} ({size:,} bytes)")
+            return cls._shown(f"{path}\0{mode}\0{content}", f"file_write ({mode}) {path} ({size:,} bytes): {preview(content)}", retry, payload, f"file_write ({mode}) {path} ({size:,} bytes)")
         shown = {k: v for k, v in args.items() if k != "_index"}
         flat = json.dumps(shown, ensure_ascii=False, sort_keys=True, default=str)
         pretty = json.dumps(shown, ensure_ascii=False, sort_keys=True, default=str, indent=2)
@@ -191,7 +211,7 @@ class ApprovalDetails:
                 "old_content (must match the file exactly once)", "new_content",
             )) or "(old_content and new_content are identical)"
             payload = f"tool: file_patch\npath: {path}\nlength: {len(flat):,} chars\n--- diff ---\n{diff}\n--- arguments ---\n{pretty}"
-        return cls(flat, f"{tool} {preview(flat)}", f"Call {tool} with exactly these arguments: {flat}", payload, f"{tool} {flat[:160]}{'…' if len(flat) > 160 else ''}")
+        return cls._shown(flat, f"{tool} {preview(flat)}", f"Call {tool} with exactly these arguments: {flat}", payload, f"{tool} {flat[:160]}{'…' if len(flat) > 160 else ''}")
 
 
 @dataclass
