@@ -50,12 +50,16 @@ Priority order in `load_clients_from_env()`:
 4. **EchoBackend** — test fallback (always present)
 
 Anthropic, OpenAI and Echo run on the shared `fei2_agent_core.llm` providers. Kiro ACP has no
-core equivalent, so Keel keeps it as an `LLMProvider` of its own. The `*Backend` classes in
+core equivalent, so Keel keeps it as an `LLMProvider` of its own. Kiro never runs its own tools (they would skip the approval gate):
+it starts without `--trust-all-tools`, with `--trust-tools=` and a Keel-owned tool-less agent, rejects every
+`session/request_permission`, and aborts the call on any tool-call notification. The `*Backend` classes in
 `core/llm_client.py` only adapt Keel's message/tool shape onto a provider.
-The replayed tool conversation is bounded per call (default 300k chars; `KEEL_CONTEXT_BUDGET_CHARS` or
-`context_budget_chars` in the config): old tool output is shrunk first, then the oldest assistant/result
-pairs are dropped whole, so tool_use/tool_result pairing stays valid. The first user turn and the latest
-pair are always kept.
+The replayed tool conversation is bounded per call by a token estimate (CJK characters ~1 token each, other
+text ~4 characters per token), system prompt and tool schemas included. Default 80,000 tokens, sized for
+128k-context models; `KEEL_CONTEXT_BUDGET_TOKENS` or `context_budget_tokens` in the config override it
+(the older `KEEL_CONTEXT_BUDGET_CHARS` / `context_budget_chars` still apply as an extra cap in characters).
+Old tool output is shrunk first, then the oldest assistant/result pairs are dropped whole, so
+tool_use/tool_result pairing stays valid. The first user turn and the latest pair are always kept.
 
 ## Memory Architecture (Karpathy LLM Wiki)
 

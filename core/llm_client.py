@@ -26,7 +26,9 @@ from .kiro_acp import KiroAcpProvider, KiroSessionError
 REQUEST_TIMEOUT_SECONDS = 300
 NO_TOOL_OUTPUT = "(no output)"
 CONTINUE_PROMPT = "(continue)"
-DEFAULT_CONTEXT_BUDGET_CHARS = 300_000  # ~75k tokens of replayed conversation; KEEL_CONTEXT_BUDGET_CHARS overrides
+# Per request, system prompt and tool schemas included: sized for 128k-context models, leaving room for
+# the reply and for the estimate being off by ~25% (CJK-heavy text is the hard case).
+DEFAULT_CONTEXT_BUDGET_TOKENS = 80_000
 OLD_RESULT_CHARS = 800
 RECENT_MESSAGES_KEPT_WHOLE = 6
 
@@ -106,17 +108,20 @@ class ProviderBackend:
             self._pending_tool_ids = []
             self._system = "\n\n".join(_text(m.get("content", "")) for m in messages if m.get("role") == "system")
         added = self._to_native(messages)
-        self._conversation = bound_conversation(self._conversation + added, _context_budget(), len(self._system))
+        specs = [
+            ToolSpec(fn["name"], fn.get("description", ""), fn.get("parameters") or {"type": "object", "properties": {}})
+            for fn in (t["function"] for t in tools if t.get("type") == "function")
+        ]
+        budget, max_chars = _context_budget()
+        fixed = estimate_tokens(self._system) + estimate_tokens(json.dumps([vars(t) for t in specs], ensure_ascii=False))
+        self._conversation = bound_conversation(self._conversation + added, budget, fixed, max_chars, len(self._system))
         try:
             response = self.provider.complete_with_tools(ProviderRequest(
                 model=self._model(),
                 system=self._system,
                 max_tokens=self._max_tokens(),
                 messages=list(self._conversation),
-                tools=[
-                    ToolSpec(fn["name"], fn.get("description", ""), fn.get("parameters") or {"type": "object", "properties": {}})
-                    for fn in (t["function"] for t in tools if t.get("type") == "function")
-                ],
+                tools=specs,
             ))
         except Exception:
             del self._conversation[len(self._conversation) - len(added):]
@@ -192,22 +197,42 @@ def _clean_assistant(message):
     return {**message, "content": content}
 
 
-def _context_budget() -> int:
-    raw = os.environ.get("KEEL_CONTEXT_BUDGET_CHARS")
-    if raw is None:
-        try:
-            from .config import load_config
-            raw = load_config().get("context_budget_chars")
-        except Exception:
-            raw = None
+_CJK = re.compile("[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef\U00020000-\U0002fa1f]")
+
+
+def estimate_tokens(text: str) -> int:
+    """Cheap token estimate: CJK characters ~1 token each, everything else ~4 characters per token."""
+    cjk = len(_CJK.findall(text))
+    return cjk + (len(text) - cjk + 3) // 4
+
+
+def _context_budget() -> tuple[int, int | None]:
+    """(token budget for one request, optional legacy cap in characters).
+
+    `KEEL_CONTEXT_BUDGET_TOKENS` / `context_budget_tokens` in the config set the tokens. The older
+    `KEEL_CONTEXT_BUDGET_CHARS` / `context_budget_chars` still work as an additional hard cap in characters.
+    """
     try:
-        return max(int(raw), 20_000) if raw is not None else DEFAULT_CONTEXT_BUDGET_CHARS
-    except (TypeError, ValueError):
-        return DEFAULT_CONTEXT_BUDGET_CHARS
+        from .config import load_config
+        cfg = load_config()
+    except Exception:
+        cfg = {}
+
+    def number(env, key):
+        raw = os.environ.get(env, cfg.get(key))
+        try:
+            return int(raw) if raw not in (None, "") else None
+        except (TypeError, ValueError):
+            return None
+
+    tokens = number("KEEL_CONTEXT_BUDGET_TOKENS", "context_budget_tokens")
+    chars = number("KEEL_CONTEXT_BUDGET_CHARS", "context_budget_chars")
+    return (max(tokens, 5_000) if tokens else DEFAULT_CONTEXT_BUDGET_TOKENS), (max(chars, 20_000) if chars else None)
 
 
-def _size(messages) -> int:
-    return len(json.dumps(messages, ensure_ascii=False, default=str))
+def _measure(message) -> tuple[int, int]:
+    text = json.dumps(message, ensure_ascii=False, default=str)
+    return estimate_tokens(text), len(text)
 
 
 def _shrink(value, limit=OLD_RESULT_CHARS):
@@ -216,15 +241,24 @@ def _shrink(value, limit=OLD_RESULT_CHARS):
     return value
 
 
-def bound_conversation(messages: list[dict], budget: int, fixed_chars: int = 0) -> list[dict]:
-    """Keep what is sent per call under `budget` chars without breaking tool_use/tool_result pairs.
+def bound_conversation(
+    messages: list[dict], budget_tokens: int, fixed_tokens: int = 0, max_chars: int | None = None, fixed_chars: int = 0,
+) -> list[dict]:
+    """Keep what is sent per call under the token budget without breaking tool_use/tool_result pairs.
 
+    `fixed_tokens` is what the request carries besides these messages (system prompt, tool schemas).
     First shrink old tool output and old prompts (the working-memory anchor in the newest turn
     carries their summary); if that is not enough, drop the oldest assistant+result groups whole.
     The first user turn and the latest group (an assistant turn and the results answering it)
     are always kept.
     """
-    if _size(messages) + fixed_chars <= budget:
+    sizes = [_measure(m) for m in messages]
+
+    def over(sizes) -> bool:
+        tokens = fixed_tokens + sum(t for t, _ in sizes)
+        return tokens > budget_tokens or (max_chars is not None and fixed_chars + sum(c for _, c in sizes) > max_chars)
+
+    if not over(sizes):
         return messages
     keep = min(len(messages), RECENT_MESSAGES_KEPT_WHOLE)
     out = []
@@ -244,9 +278,11 @@ def bound_conversation(messages: list[dict], budget: int, fixed_chars: int = 0) 
                 for b in content
             ]
         out.append(message)
+        sizes[index] = _measure(message)
     starts = [i for i, m in enumerate(out) if m.get("role") == "assistant"]
-    while len(starts) > 1 and _size(out) + fixed_chars > budget:
+    while len(starts) > 1 and over(sizes):
         del out[starts[0]:starts[1]]
+        del sizes[starts[0]:starts[1]]
         starts = [i for i, m in enumerate(out) if m.get("role") == "assistant"]
     return out
 

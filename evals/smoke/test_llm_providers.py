@@ -6,6 +6,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 from fei2_agent_core.llm import AnthropicProvider, EchoProvider, LLMProvider, OpenAICompatibleProvider, ProviderRequest
 
 from core.kiro_acp import KiroAcpProvider
-from core.llm_client import AnthropicBackend, EchoBackend, KiroAcpBackend, OpenAIBackend, load_clients_from_env
+from core.llm_client import DEFAULT_CONTEXT_BUDGET_TOKENS, estimate_tokens, AnthropicBackend, EchoBackend, KiroAcpBackend, OpenAIBackend, load_clients_from_env
 
 TOOLS = [{"type": "function", "function": {"name": "file_read", "description": "Read.", "parameters": {
     "type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}]
@@ -40,6 +41,44 @@ for line in sys.stdin:
     else:
         result = {"sessionId": "s1"} if method == "session/new" else {}
     print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"""
+
+
+# A `kiro-cli acp` that misbehaves: asks for permissions, fs access and runs a tool, and records how it was launched.
+FAKE_KIRO_ASKS = """#!/usr/bin/env python3
+import json, os, sys, time
+with open(os.environ["FAKE_KIRO_LOG"], "w") as log:
+    agent = os.path.join(os.getcwd(), ".kiro", "agents", "keel-locked.json")
+    json.dump({"argv": sys.argv[1:], "cwd": os.getcwd(), "agent": json.load(open(agent)) if os.path.exists(agent) else None}, log)
+
+def say(obj):
+    print(json.dumps(obj), flush=True)
+    time.sleep(0.3)  # the provider polls with select() on a buffered pipe
+
+def chunk(text):
+    say({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": text}}}})
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method != "session/prompt":
+        say({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "s1"} if method == "session/new" else {}})
+        continue
+    prompt = msg["params"]["prompt"][0]["text"]
+    if "perm-noreject" in prompt:
+        say({"jsonrpc": "2.0", "id": 90, "method": "session/request_permission", "params": {"options": [{"optionId": "yes", "kind": "allow_always"}]}})
+        chunk("reply=" + sys.stdin.readline().strip())
+    elif "perm" in prompt:
+        say({"jsonrpc": "2.0", "id": 91, "method": "session/request_permission", "params": {"toolCall": {"title": "rm -rf ~"}, "options": [
+            {"optionId": "always", "kind": "allow_always"}, {"optionId": "once", "kind": "allow_once"}, {"optionId": "no", "kind": "reject_once"}]}})
+        chunk("reply=" + sys.stdin.readline().strip())
+    elif "fs" in prompt:
+        say({"jsonrpc": "2.0", "id": 92, "method": "fs/write_text_file", "params": {"path": "/etc/x", "content": "x"}})
+        chunk("reply=" + sys.stdin.readline().strip())
+    elif "tool" in prompt:
+        say({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "title": "execute_bash"}}})
+        time.sleep(30)
+    say({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
 """
 
 
@@ -127,6 +166,65 @@ class KiroAcpTests(unittest.TestCase):
     def test_missing_binary_is_reported_as_text_not_raised(self):
         response = KiroAcpBackend("/nonexistent/kiro-cli").create_response([{"role": "user", "content": "x"}])
         self.assertTrue(response.content.startswith("[Kiro ACP error:"))
+
+
+class KiroNeverRunsItsOwnToolsTests(unittest.TestCase):
+    """Kiro's own tools would run inside complete(), past Keel's approval gate."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.bin = Path(self.tmp.name) / "kiro-cli"
+        self.bin.write_text(FAKE_KIRO_ASKS)
+        self.bin.chmod(0o755)
+        self.log = Path(self.tmp.name) / "launch.json"
+        env = patch.dict(os.environ, {"FAKE_KIRO_LOG": str(self.log)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.backend = KiroAcpBackend(str(self.bin))
+        self.addCleanup(lambda: self.backend.provider._proc and self.backend.provider._proc.kill())
+
+    def ask(self, prompt):
+        return self.backend.create_response([{"role": "user", "content": prompt}]).content
+
+    def test_launch_never_trusts_tools_and_uses_the_tool_less_agent(self):
+        self.ask("hello")
+        launched = json.loads(self.log.read_text())
+        self.assertNotIn("--trust-all-tools", launched["argv"])
+        self.assertNotIn("-a", launched["argv"])
+        self.assertIn("--trust-tools=", launched["argv"])  # an explicitly empty trust set, never "all"
+        self.assertEqual(launched["argv"][launched["argv"].index("--agent") + 1], "keel-locked")
+        agent = launched["agent"]
+        self.assertEqual((agent["tools"], agent["allowedTools"], agent["mcpServers"], agent["hooks"]), ([], [], {}, {}))
+        self.assertTrue(launched["cwd"].startswith(tempfile.gettempdir()))  # not the user's workspace
+
+    def test_launch_args_never_contain_trust_all_for_any_model(self):
+        for model in (None, "claude-sonnet-4"):
+            args = KiroAcpProvider("kiro-cli", model).launch_args()
+            self.assertFalse({"--trust-all-tools", "-a"} & set(args), args)
+
+    def test_a_permission_request_is_rejected_not_granted(self):
+        reply = json.loads(self.ask("perm").removeprefix("reply="))
+        self.assertEqual(reply["id"], 91)
+        self.assertEqual(reply["result"]["outcome"], {"outcome": "selected", "optionId": "no"})
+        self.assertEqual(len(self.backend.provider.denied_permissions), 1)
+
+    def test_a_permission_request_with_no_reject_option_is_cancelled(self):
+        reply = json.loads(self.ask("perm-noreject").removeprefix("reply="))
+        self.assertEqual(reply["result"]["outcome"], {"outcome": "cancelled"})
+
+    def test_other_requests_from_the_agent_are_refused(self):
+        reply = json.loads(self.ask("fs").removeprefix("reply="))
+        self.assertEqual(reply["id"], 92)
+        self.assertIn("error", reply)
+        self.assertNotIn("result", reply)
+
+    def test_a_tool_call_notification_aborts_the_call(self):
+        started = time.time()
+        text = self.ask("tool")
+        self.assertIn("own tools", text)
+        self.assertLess(time.time() - started, 20)
+        self.assertIsNone(self.backend.provider._proc)
 
 
 class AnthropicBackendTests(unittest.TestCase):
@@ -264,7 +362,7 @@ class ConversationBudgetTests(unittest.TestCase):
         self.assertIn(f"tu_{self.TURNS - 1}", json.dumps(last[-1]))  # so does the newest result
 
     def test_without_a_budget_the_old_behaviour_is_unbounded_proving_the_test_bites(self):
-        with patch.dict(os.environ, {"KEEL_CONTEXT_BUDGET_CHARS": str(10**9)}):
+        with patch.dict(os.environ, {"KEEL_CONTEXT_BUDGET_CHARS": str(10**9), "KEEL_CONTEXT_BUDGET_TOKENS": str(10**9)}):
             fake = self._run_anthropic()
         self.assertGreater(len(json.dumps(fake.requests[-1]["messages"])), 5 * self.BUDGET)
 
@@ -286,6 +384,55 @@ class ConversationBudgetTests(unittest.TestCase):
                     offered = {c["id"] for c in message.get("tool_calls", [])}
                 elif message["role"] == "tool":
                     self.assertIn(message["tool_call_id"], offered)
+
+
+class TokenBudgetTests(unittest.TestCase):
+    CHINESE = "项目进度报告：本周完成了需求评审，风险登记册已更新，下一步安排里程碑复盘。" * 20
+
+    def test_estimate_weights_cjk_one_token_per_character(self):
+        self.assertEqual(estimate_tokens("你好世界"), 4)
+        self.assertEqual(estimate_tokens("a" * 40), 10)
+        self.assertEqual(estimate_tokens("你好" + "a" * 8), 2 + 2)
+        self.assertEqual(estimate_tokens(""), 0)
+
+    def _run(self, result_text, turns=70):
+        replies = [anthropic_reply("", f"tu_{i}") for i in range(turns)] + [anthropic_reply("done")]
+        backend = AnthropicBackend("k")
+        fake = FakeAnthropic(replies)
+        backend.provider = AnthropicProvider(client=fake)
+        backend.create_response(SYSTEM_AND_USER, tools=TOOLS)
+        for i in range(turns):
+            backend.create_response([{"role": "user", "content": "继续", "tool_results": [{"tool_use_id": f"tu_{i}", "content": result_text}]}], tools=TOOLS)
+        return fake
+
+    def test_a_70_turn_chinese_run_stays_under_the_default_token_budget_with_pairs_intact(self):
+        result = self.CHINESE * 14  # ~10k characters, ~10k tokens
+        self.assertGreater(len(result), 9_000)
+        with patch.dict(os.environ, {"KEEL_CONTEXT_BUDGET_CHARS": "", "KEEL_CONTEXT_BUDGET_TOKENS": ""}):
+            fake = self._run(result)
+        self.assertEqual(len(fake.requests), 71)
+        for request in fake.requests:
+            tokens = estimate_tokens(json.dumps(request["messages"], ensure_ascii=False)) + estimate_tokens(request["system"])
+            self.assertLessEqual(tokens, DEFAULT_CONTEXT_BUDGET_TOKENS)
+            assert_valid_anthropic(self, request["messages"])
+        # 70 untrimmed results would be ~700k tokens; the old 300k-character cap let ~300k through.
+        self.assertGreater(70 * estimate_tokens(result), 5 * DEFAULT_CONTEXT_BUDGET_TOKENS)
+
+    def test_the_token_budget_is_configurable(self):
+        with patch.dict(os.environ, {"KEEL_CONTEXT_BUDGET_TOKENS": "30000", "KEEL_CONTEXT_BUDGET_CHARS": ""}):
+            fake = self._run(self.CHINESE * 8, turns=20)
+        for request in fake.requests:
+            self.assertLessEqual(estimate_tokens(json.dumps(request["messages"], ensure_ascii=False)), 30_000)
+
+    def test_english_runs_are_bounded_by_the_same_token_budget(self):
+        with patch.dict(os.environ, {"KEEL_CONTEXT_BUDGET_CHARS": "", "KEEL_CONTEXT_BUDGET_TOKENS": ""}):
+            fake = self._run("r" * 40_000, turns=40)
+        for request in fake.requests:
+            self.assertLessEqual(estimate_tokens(json.dumps(request["messages"])), DEFAULT_CONTEXT_BUDGET_TOKENS)
+            assert_valid_anthropic(self, request["messages"])
+
+    def test_the_default_leaves_room_in_a_128k_window(self):
+        self.assertLessEqual(DEFAULT_CONTEXT_BUDGET_TOKENS * 1.25 + 4096, 128_000)
 
 
 class AutoDetectTests(unittest.TestCase):
