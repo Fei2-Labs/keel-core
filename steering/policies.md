@@ -26,11 +26,13 @@ Every tool call is checked by `core/approval.py` through `fei2_agent_core.decide
 | Tier | What happens | Tools |
 |------|--------------|-------|
 | `auto` | runs | `file_read`, `search_memory`, `list_projects`, `list_skills`, `list_mcp_servers`, `activate_skill`, `update_working_checkpoint`, `start_long_term_update`, `ask_user` |
-| `notify_after` | runs, then is listed at the end of the reply ("Actions taken without asking first") | inside the data dir: `file_write`, `file_patch`, `new_project`, `onboard_project`, `log_decision`, `log_meeting`, `update_tasks`, `status_report`, `raid_review`, `generate_ppt`, `generate_excel`, `generate_gantt`, `generate_risk_matrix`, `create_skill`, `delete_skill`; always: `spawn_subagent` (its own actions are gated in its process) |
-| `approve_before` | does **not** run; Keel asks via `ask_user` and waits for `/approve` or `/deny` | `code_run` (python / shell / powershell, always); any write tool whose target is outside the data dir (or escapes it via `..` or a symlink); every MCP tool (`mcp__*`); any tool without a rule (fails closed) |
+| `notify_after` | runs, then is listed at the end of the reply ("Actions taken without asking first") | inside the data dir: `file_write`, `file_patch`, `new_project`, `onboard_project`, `log_decision`, `log_meeting`, `update_tasks`, `status_report`, `raid_review`, `generate_ppt`, `generate_excel`, `generate_gantt`, `generate_risk_matrix`, `create_skill`, `delete_skill` |
+| `approve_before` | does **not** run; Keel asks via `ask_user` and waits for `/approve <id>` or `/deny` | `code_run` (python / shell / powershell, always); `spawn_subagent` (a fresh Keel process imports whatever is on disk); any write tool whose target is outside the data dir (or escapes it via `..` or a symlink) **or inside Keel's own code/config** (see below); every MCP tool (`mcp__*`); any tool without a rule (fails closed) |
 
 - The data dir is `~/Keel` (or `KEEL_DATA_DIR` / `data_dir` in the config). Add more trusted write locations with `approval.write_roots`.
-- `/approve` allows exactly the held action (same tool and same code / path / content) once, for the next task only. A changed request needs a new approval.
+- **Keel's own code is never a trusted write target**, wherever the data dir is. The install/source tree (including a repo checkout used as the data dir, where only `projects/`, `memory/`, `skills/`, `events/` and `temp/` stay data), `~/.config/keel` (config, API token), the Python prefix / site-packages and any `.git` are `approve_before` for every write tool.
+- `/pending` prints the complete payload of every held action (full code; target path and full content; a diff for patches; `{{file:…}}` references expanded) with a hash. The prompt only previews the first 160 characters and says when it truncated.
+- `/approve <id>` allows exactly that held action (the id is random and appears only in the approval prompt; same tool and same code / path / content) once, for the next task only. A bare `/approve` approves nothing, and only a person (CLI/TUI, or the authenticated desktop app) can approve — not a subagent or scheduled task. A changed request needs a new approval.
 - Config (`~/.config/keel/config.json`), all keys optional:
 
   ```json

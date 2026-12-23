@@ -21,8 +21,9 @@ _SLASH_HELP = """Slash commands:
   /sessions                 List saved sessions.
   /working                  Show current working memory slots.
   /llms / /llm N            List or switch LLM clients.
-  /approve                  Allow the action(s) held for approval, once.
-  /deny                     Drop the action(s) held for approval.
+  /pending                  Show the full payload of every action held for approval.
+  /approve <id>             Allow the held action with that id, once.
+  /deny [id]                Drop one (or all) held actions.
   /role [name]              List roles or select the active one (default: orchestrator).
   /tools                    Show available tool schemas.
   /mcp                      Show MCP server status.
@@ -50,6 +51,7 @@ from .tools_registry import load_tools_schema, summarize_tools
 
 
 SCRIPT_DIR = ROOT
+APPROVER_SOURCES = {"user", "api"}  # a person at the CLI/TUI or in the (authenticated) desktop app
 
 
 def _read_if_exists(path: Path) -> str:
@@ -212,7 +214,7 @@ class Runtime:
             self.handler.working.update(cleaned)
         self._working_carryover = dict(cleaned)
 
-    def _handle_slash(self, raw: str, output_queue: queue.Queue) -> str | None:
+    def _handle_slash(self, raw: str, output_queue: queue.Queue, source: str = "user") -> str | None:
         if not raw.startswith("/"):
             return raw
         text = raw.strip()
@@ -255,16 +257,34 @@ class Runtime:
                 output_queue.put({"done": f"Active role: {wanted} (applies from the next message)", "source": "system"})
             return None
 
-        if text == "/approve":
-            held = self.gate.approve_pending()
-            if not held:
+        if text == "/pending":
+            held = list(self.gate.pending.values())
+            body = "\n\n".join(h.describe() for h in held) if held else "Nothing is waiting for approval."
+            output_queue.put({"done": body, "source": "system"})
+            return None
+
+        if text == "/approve" or text.startswith("/approve "):
+            ids = text.split()[1:]
+            if source not in APPROVER_SOURCES:
+                output_queue.put({"done": f"/approve is not accepted from '{source}'; a person must approve it.", "source": "system"})
+                return None
+            if not self.gate.pending:
                 output_queue.put({"done": "Nothing is waiting for approval.", "source": "system"})
                 return None
-            steps = "\n\n".join(h.retry for h in held)
+            if not ids:
+                waiting = ", ".join(h.id for h in self.gate.pending.values())
+                output_queue.put({"done": f"Say which action: /approve <id> (waiting: {waiting}). /pending shows what each one would do.", "source": "system"})
+                return None
+            approved, unknown = self.gate.approve(ids)
+            if unknown:
+                output_queue.put({"done": f"No held action with id {', '.join(unknown)}. Nothing was approved." if not approved else f"Unknown id(s) ignored: {', '.join(unknown)}.", "source": "system"})
+            if not approved:
+                return None
+            steps = "\n\n".join(h.retry for h in approved)
             return "[System] The user approved the held action(s). Perform exactly the following now, then continue the original task:\n\n" + steps
 
-        if text == "/deny":
-            count = self.gate.deny_pending()
+        if text == "/deny" or text.startswith("/deny "):
+            count = self.gate.deny(text.split()[1:])
             output_queue.put({"done": f"Dropped {count} held action(s)." if count else "Nothing is waiting for approval.", "source": "system"})
             return None
 
@@ -374,7 +394,7 @@ class Runtime:
     def run_forever(self):
         while True:
             task = self.task_queue.get()
-            raw_query = self._handle_slash(task["query"], task["output"])
+            raw_query = self._handle_slash(task["query"], task["output"], task["source"])
             if raw_query is None:
                 self.task_queue.task_done()
                 continue

@@ -72,7 +72,8 @@ is the default; `/role <name>` switches it for the session.
 
 `core/approval.py` routes every tool call through `fei2_agent_core.decide_approval` (tiers `auto` /
 `notify_after` / `approve_before`). A call that needs approval does not run: it is parked, the loop
-stops with Keel's `ask_user` interruption, and `/approve` lets the next task run exactly that call once.
+stops with Keel's `ask_user` interruption; `/pending` shows the full payload and `/approve <id>` lets the
+next task run exactly that call once. Keel's own code and config are never a notify-after write target.
 The tier of each tool and the config keys are in `steering/policies.md`.
 
 ## Memory Architecture (Karpathy LLM Wiki)

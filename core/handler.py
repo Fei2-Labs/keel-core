@@ -11,7 +11,7 @@ from typing import Any
 from fei2_agent_core import PolicyOutcome
 
 from .agent_loop import BaseHandler, StepOutcome
-from .approval import build_gate
+from .approval import ApprovalDetails, Held, build_gate
 from .memory import ROOT, get_global_memory, append_episode, log_access, search_memory
 from .skills import list_skills, load_skill, create_skill, delete_skill, active_skills_prompt
 from tools import artifacts, ask_user, code_run, file_ops, pm_tools, project_tools, working_memory_tools
@@ -225,36 +225,44 @@ class HarnessHandler(BaseHandler):
             next_prompt=self._anchor(skip=args.get("_index", 0) > 0),
         )
 
-    def _approval_details(self, tool_name, args, response) -> tuple[str, str, str]:
-        """(material the approval is bound to, human summary, instruction to redo it once approved)."""
+    def _expand(self, text: str) -> str:
+        """What the write tools will actually write: `{{file:...}}` references resolved."""
+        try:
+            return file_ops.expand_file_refs(text, base_dir=str(self.cwd))
+        except ValueError:
+            return text  # a bad reference fails the tool itself; nothing is written
+
+    def _approval_details(self, tool_name, args, response) -> ApprovalDetails:
         if tool_name == "code_run":
             code_type = args.get("type", "python")
             code = args.get("code") or args.get("script") or self._extract_block(response, code_type) or ""
-            cwd = self._abs(args.get("cwd") or "./")
-            material = f"{code_type}\0{cwd}\0{code}"
-            preview = code.strip().replace("\n", " ")[:160]
-            retry = f"Call code_run with type={code_type}, cwd={cwd} and this exact code:\n```{code_type}\n{code}\n```"
-            return material, f"code_run ({code_type}) in {cwd}: {preview}", retry
+            return ApprovalDetails.build(tool_name, args, code=code, code_type=code_type, cwd=self._abs(args.get("cwd") or "./"))
         if tool_name == "file_write":
-            path = self._abs(args.get("path", ""))
-            mode = args.get("mode", "overwrite")
             content = file_ops.extract_content_block(getattr(response, "content", "") or "") or ""
-            retry = f"Call file_write with path={path} and mode={mode}, and put this exact content in <file_content> tags:\n<file_content>\n{content}\n</file_content>"
-            return f"{path}\0{mode}\0{content}", f"file_write ({mode}) {path} ({len(content.encode('utf-8'))} bytes)", retry
-        shown = {k: v for k, v in args.items() if k != "_index"}
-        payload = json.dumps(shown, ensure_ascii=False, sort_keys=True, default=str)
-        return payload, f"{tool_name} {payload[:160]}", f"Call {tool_name} with exactly these arguments: {payload}"
+            return ApprovalDetails.build(
+                tool_name, args, path=self._abs(args.get("path", "")), mode=args.get("mode", "overwrite"), content=self._expand(content),
+            )
+        if tool_name == "file_patch":
+            patch_args = {**args, "path": self._abs(args.get("path", "")), "new_content": self._expand(str(args.get("new_content", "")))}
+            return ApprovalDetails.build(tool_name, patch_args, path=patch_args["path"])
+        return ApprovalDetails.build(tool_name, args)
 
-    def _held(self, summary: str, reason: str) -> StepOutcome:
-        question = f"Approval needed before running {summary}. Reason: {reason}. Reply /approve to allow this once, or /deny."
-        return StepOutcome(ask_user.ask_user(question, ["/approve", "/deny"]), next_prompt="", should_exit=True)
+    def _held(self, held: Held, reason: str) -> StepOutcome:
+        question = (
+            f"Approval needed [{held.id}] before running {held.summary}. Reason: {reason}. "
+            f"Run /pending to read the full payload (sha256 {held.fingerprint[:16]}), then /approve {held.id} to allow it once, or /deny."
+        )
+        return StepOutcome(ask_user.ask_user(question, [f"/approve {held.id}", "/deny"]), next_prompt="", should_exit=True)
 
     def status_footer(self) -> str:
         """What the user must see after a task: held actions and notify-after side effects."""
         parts = []
         if self.gate.pending:
-            lines = [f"- {held.summary}" for held in self.gate.pending.values()]
-            parts.append("Approval needed (nothing was run):\n" + "\n".join(lines) + "\nReply /approve to allow once, or /deny.")
+            lines = [f"- [{held.id}] {held.summary}" for held in self.gate.pending.values()]
+            parts.append(
+                "Approval needed (nothing was run):\n" + "\n".join(lines)
+                + "\nRun /pending to read exactly what would run, then /approve <id> to allow one once, or /deny."
+            )
         if self.notices:
             parts.append("Actions taken without asking first:\n" + "\n".join(f"- {n}" for n in self.notices))
         return ("\n\n" + "\n\n".join(parts)) if parts else ""
@@ -264,18 +272,20 @@ class HarnessHandler(BaseHandler):
             self.tools_used.append(tool_name)
         verdict = None
         if tool_name.startswith("mcp__") or hasattr(self, f"do_{tool_name}"):
-            material, summary, retry = self._approval_details(tool_name, args, response)
-            verdict = self.gate.policy.evaluate(tool_name, args, cwd=self.cwd, material=material)
-            if not self.gate.admit(verdict, summary, retry):
+            details = self._approval_details(tool_name, args, response)
+            summary = details.summary
+            verdict = self.gate.policy.evaluate(tool_name, args, cwd=self.cwd, material=details.material)
+            if not self.gate.admit(verdict, details):
+                held = self.gate.held_for(verdict)
                 yield f"[Approval] {summary} held: {verdict.decision.reason}\n"
-                return self._held(summary, verdict.decision.reason)
+                return self._held(held, verdict.decision.reason)
         outcome = yield from self._run_tool(tool_name, args, response, index)
         if verdict is not None and verdict.outcome is PolicyOutcome.ALLOW_THEN_NOTIFY:
             data = getattr(outcome, "data", None)
             failed = isinstance(data, dict) and (data.get("status") == "error" or "error" in data)
             if not failed:
-                self.notices.append(summary)
-                yield f"[Notice] {summary}\n"
+                self.notices.append(details.label)
+                yield f"[Notice] {details.label}\n"
         return outcome
 
     def _run_tool(self, tool_name, args, response, index=0):

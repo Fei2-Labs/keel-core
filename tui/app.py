@@ -15,7 +15,8 @@ _HELP = """\
 [cyan]/clear[/]       Clear screen
 [cyan]/quit[/]        Exit
 [cyan]/llms[/]        List LLM backends
-[cyan]/approve[/]     Allow the held action once ([cyan]/deny[/] drops it)
+[cyan]/pending[/]     Show exactly what is held for approval
+[cyan]/approve <id>[/] Allow the held action once ([cyan]/deny[/] drops it)
 [cyan]/role[/]        List roles or select one
 [cyan]/tools[/]       List available tools
 [cyan]/models[/]      Show model routing
@@ -54,7 +55,7 @@ def run_tui(runtime, project: str | None = None):
             break
 
         # Slash commands
-        if raw.startswith("/") and raw != "/approve":  # /approve resumes the agent, so it streams like a task
+        if raw.startswith("/") and raw.split()[0] != "/approve":  # /approve resumes the agent, so it streams like a task
             if raw == "/help":
                 console.print(Panel(_HELP, title="Commands", border_style="dim", expand=False))
                 continue
@@ -83,7 +84,7 @@ def run_tui(runtime, project: str | None = None):
             continue
 
         # Agent task
-        query = f"[project:{project}] {raw}" if project and raw != "/approve" else raw
+        query = f"[project:{project}] {raw}" if project and raw.split()[0] != "/approve" else raw
         console.print(f"[dim]{'─' * 40}[/dim]")
         output_queue = runtime.put_task(query, source="user")
         renderer.show_spinner()
