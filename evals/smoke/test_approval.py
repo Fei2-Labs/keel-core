@@ -307,6 +307,7 @@ class SlashCommandTests(ApprovalTestCase):
 
         self.runtime = Runtime()
         self.runtime.gate = ApprovalGate(make_policy(self.data))
+        self.runtime.evidence = None  # keep the real Runtime from logging into the repo's events/
         self.out: queue.Queue = queue.Queue()
         self.handler_ = HarnessHandler(self.runtime, history=[], cwd=self.data / "scratch")
 
@@ -462,6 +463,7 @@ class HumanSeesWhatRunsTests(ApprovalTestCase):
 
         runtime = Runtime()
         runtime.gate = ApprovalGate(make_policy(self.data))
+        runtime.evidence = None
         handler = HarnessHandler(runtime, history=[], cwd=self.data / "scratch")
         code = self.long_code()
         self.assertGreater(len(code), 160)
