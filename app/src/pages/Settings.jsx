@@ -116,7 +116,7 @@ export default function SettingsPage() {
 
       <section className="bg-surface border border-border rounded-xl p-5 space-y-3">
         <h2 className="font-medium text-sm">API Server</h2>
-        <p className="text-xs text-text-muted">The backend API runs at <code className="font-mono bg-bg px-1 rounded">http://127.0.0.1:8457</code>. Start it with <code className="font-mono bg-bg px-1 rounded">python3 api/server.py</code>.</p>
+        <p className="text-xs text-text-muted">The backend API runs at <code className="font-mono bg-bg px-1 rounded">http://127.0.0.1:8457</code>. Start it with <code className="font-mono bg-bg px-1 rounded">python3 api/server.py</code>. Every request needs the token in <code className="font-mono bg-bg px-1 rounded">~/.config/keel/api_token</code> (the desktop app reads it for you).</p>
       </section>
     </div>
   );

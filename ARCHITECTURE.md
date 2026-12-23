@@ -76,6 +76,15 @@ stops with Keel's `ask_user` interruption; `/pending` shows the full payload and
 next task run exactly that call once. Keel's own code and config are never a notify-after write target.
 The tier of each tool and the config keys are in `steering/policies.md`.
 
+## Local API access
+
+Every route of `api/server.py` needs `Authorization: Bearer <token>`, the per-install random token in
+`~/.config/keel/api_token` (mode 0600, created on first start; `KEEL_API_TOKEN` overrides it). CORS allows
+only the desktop app (`tauri://localhost`, `http(s)://tauri.localhost`) and the dev UI
+(`http://localhost:1420`); add more with `KEEL_API_CORS_ORIGINS`. The desktop app reads the token via its
+`api_token` command; for `pnpm dev` in a browser run
+`VITE_KEEL_API_TOKEN=$(cat ~/.config/keel/api_token) pnpm dev`. The CLI/TUI use the runtime directly.
+
 ## Memory Architecture (Karpathy LLM Wiki)
 
 ```
