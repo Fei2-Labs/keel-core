@@ -18,6 +18,7 @@ _HELP = """\
 [cyan]/clear[/]       Clear screen
 [cyan]/quit[/]        Exit
 [cyan]/llms[/]        List LLM backends
+[cyan]/status[/]      Show role, LLM and session cost
 [cyan]/pending[/]     Show exactly what is held for approval
 [cyan]/approve <id>[/] Allow the held action once ([cyan]/deny[/] drops it)
 [cyan]/role[/]        List roles or select one

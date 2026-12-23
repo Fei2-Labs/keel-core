@@ -8,11 +8,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fei2_agent_core import PolicyOutcome
+from fei2_agent_core import EvidenceOutcome, PolicyOutcome
 
 from .agent_loop import BaseHandler, StepOutcome
 from .approval import ApprovalDetails, Held, build_gate
-from .memory import ROOT, get_global_memory, append_episode, log_access, search_memory
+from .memory import PROJECTS, ROOT, get_global_memory, append_episode, log_access, search_memory
 from .skills import list_skills, load_skill, create_skill, delete_skill, active_skills_prompt
 from tools import artifacts, ask_user, code_run, file_ops, pm_tools, project_tools, working_memory_tools
 from tools.onboard import onboard_project
@@ -254,6 +254,40 @@ class HarnessHandler(BaseHandler):
         )
         return StepOutcome(ask_user.ask_user(question, [f"/approve {held.id}", "/deny"]), next_prompt="", should_exit=True)
 
+    @staticmethod
+    def _classify(outcome) -> tuple[EvidenceOutcome, str]:
+        data = getattr(outcome, "data", None)
+        if isinstance(data, dict):
+            if data.get("status") == "INTERRUPT":
+                return EvidenceOutcome.INCONCLUSIVE, "waiting for the user"
+            if data.get("status") == "error" or "error" in data:
+                return EvidenceOutcome.FAIL, str(data.get("msg") or data.get("error") or "error")
+        if isinstance(data, str) and data.startswith("Error:"):
+            return EvidenceOutcome.FAIL, data
+        return EvidenceOutcome.PASS, ""
+
+    def _project_of(self, args) -> str | None:
+        slug = args.get("project") or args.get("slug")
+        if isinstance(slug, str) and slug:
+            return slug
+        path = args.get("path")
+        if isinstance(path, str) and path:
+            try:
+                return Path(self._abs(path)).relative_to(PROJECTS.resolve()).parts[0]
+            except (ValueError, IndexError):
+                return None
+        return None
+
+    def _record_evidence(self, tool_name, args, outcome: EvidenceOutcome, detail: str = "") -> None:
+        recorder = getattr(self.runtime, "evidence", None)
+        if recorder is None:
+            return
+        actor = f"keel-agent:{getattr(self.runtime, 'role_id', 'orchestrator')}"
+        try:
+            recorder.tool_outcome(tool_name, self._project_of(args), outcome, actor, detail)
+        except (OSError, ValueError):
+            pass  # evidence must never break a tool call
+
     def status_footer(self) -> str:
         """What the user must see after a task: held actions and notify-after side effects."""
         parts = []
@@ -278,8 +312,16 @@ class HarnessHandler(BaseHandler):
             if not self.gate.admit(verdict, details):
                 held = self.gate.held_for(verdict)
                 yield f"[Approval] {summary} held: {verdict.decision.reason}\n"
+                self._record_evidence(tool_name, args, EvidenceOutcome.INCONCLUSIVE, "held: approval needed")
                 return self._held(held, verdict.decision.reason)
-        outcome = yield from self._run_tool(tool_name, args, response, index)
+        try:
+            outcome = yield from self._run_tool(tool_name, args, response, index)
+        except Exception as exc:
+            if verdict is not None:
+                self._record_evidence(tool_name, args, EvidenceOutcome.FAIL, f"{type(exc).__name__}: {exc}")
+            raise
+        if verdict is not None and tool_name != "no_tool":
+            self._record_evidence(tool_name, args, *self._classify(outcome))
         if verdict is not None and verdict.outcome is PolicyOutcome.ALLOW_THEN_NOTIFY:
             data = getattr(outcome, "data", None)
             failed = isinstance(data, dict) and (data.get("status") == "error" or "error" in data)

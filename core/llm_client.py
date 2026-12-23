@@ -50,6 +50,11 @@ class FakeResponse:
     content: str
     tool_calls: list[FakeToolCall] = field(default_factory=list)
     thinking: str = ""
+    # What the provider reported for this call; `provider` stays empty when no model call happened.
+    provider: str = ""
+    model: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
 
 
 def _text(content) -> str:
@@ -100,7 +105,13 @@ class ProviderBackend:
         response = self.provider.complete(ProviderRequest(
             model=self._model(), system=system, prompt=prompt, max_tokens=self._max_tokens(),
         ))
-        return FakeResponse(content=response.text)
+        return self._reply(response, content=response.text)
+
+    def _reply(self, response, **fields) -> FakeResponse:
+        return FakeResponse(
+            provider=self.provider.name, model=response.model,
+            input_tokens=response.usage.input_tokens, output_tokens=response.usage.output_tokens, **fields,
+        )
 
     def _with_tools(self, messages, tools) -> FakeResponse:
         if any(m.get("role") == "system" for m in messages):
@@ -130,7 +141,8 @@ class ProviderBackend:
         if assistant is not None:
             self._conversation.append(assistant)
         self._pending_tool_ids = [call.call_id for call in response.tool_calls]
-        return FakeResponse(
+        return self._reply(
+            response,
             content=response.text,
             tool_calls=[
                 FakeToolCall(call.call_id, FakeToolFunction(call.name, json.dumps(call.arguments, ensure_ascii=False)))
@@ -296,7 +308,7 @@ class EchoBackend(ProviderBackend):
     def create_response(self, messages, tools=None):
         user_message = messages[-1].get("content", "") if messages else ""
         reply = self.provider.complete(ProviderRequest(model=self.model, prompt=str(user_message)))
-        return FakeResponse(content=f"{reply.text}\n<summary>Responded without tool use.</summary>")
+        return self._reply(reply, content=f"{reply.text}\n<summary>Responded without tool use.</summary>")
 
 
 class AnthropicBackend(ProviderBackend):
@@ -420,16 +432,17 @@ class KiroAcpBackend(ProviderBackend):
     def create_response(self, messages, tools=None):
         try:
             prompt = self._build_prompt(messages, tools)
-            text = self.provider.complete(ProviderRequest(model=self.model, prompt=prompt)).text
+            reply = self.provider.complete(ProviderRequest(model=self.kiro_model or self.model, prompt=prompt))
+            text = reply.text
         except KiroSessionError:
             return FakeResponse(content="[Error] Kiro ACP session failed.")
         except Exception as exc:
             return FakeResponse(content=f"[Kiro ACP error: {exc}]")
 
         if not text:
-            return FakeResponse(content="[Kiro ACP returned no output]")
+            return self._reply(reply, content="[Kiro ACP returned no output]")
         clean_text, tool_calls = self._parse_tool_calls(text)
-        return FakeResponse(content=clean_text, tool_calls=tool_calls)
+        return self._reply(reply, content=clean_text, tool_calls=tool_calls)
 
 
 def _find_kiro_cli() -> str | None:
@@ -447,10 +460,16 @@ class LLMClient:
     def __init__(self, backend=None):
         self.backend = backend or EchoBackend()
         self.last_tools = ""
+        self.on_call = None  # called with every FakeResponse (cost accounting)
 
     def chat(self, messages, tools=None):
         self.backend.history.extend(messages)
         response = self.backend.create_response(messages, tools=tools)
+        if self.on_call:
+            try:
+                self.on_call(response)
+            except Exception:
+                pass  # accounting must never break a model call
         if response.content:
             yield response.content
         return response

@@ -85,6 +85,16 @@ only the desktop app (`tauri://localhost`, `http(s)://tauri.localhost`) and the 
 `api_token` command; for `pnpm dev` in a browser run
 `VITE_KEEL_API_TOKEN=$(cat ~/.config/keel/api_token) pnpm dev`. The CLI/TUI use the runtime directly.
 
+## Cost and evidence
+
+Under `<data dir>/events/` (append-only JSONL, created on first use):
+
+- `cost.jsonl` — one `fei2_agent_core.CostEvent` per model call, priced with the core's table
+  (`core/telemetry.py`, `JsonlCostSink`, idempotent by key). `/status` shows the session's calls,
+  tokens and cost. Providers that report no tokens (Kiro ACP) count as $0; the echo backend is free.
+- `evidence.jsonl` — one `EvidenceEvent` per tool outcome (`tool.<name>`, project, pass / fail /
+  inconclusive for held or interrupted calls, actor `keel-agent:<role>`).
+
 ## Memory Architecture (Karpathy LLM Wiki)
 
 ```

@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import threading
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -21,6 +22,7 @@ _SLASH_HELP = """Slash commands:
   /sessions                 List saved sessions.
   /working                  Show current working memory slots.
   /llms / /llm N            List or switch LLM clients.
+  /status                   Show the session's role, LLM, model calls and cost.
   /pending                  Show the full payload of every action held for approval.
   /approve <id>             Allow the held action with that id, once.
   /deny [id]                Drop one (or all) held actions.
@@ -36,7 +38,7 @@ from .config import get_model_routing, set_model_routing
 from .crystallize import should_crystallize, crystallize, match_skill_for_query
 from .handler import HarnessHandler
 from .llm_client import load_clients_from_env, make_client_for_model
-from .memory import ROOT, append_episode, get_global_memory
+from .memory import DATA_ROOT, ROOT, append_episode, get_global_memory
 from .roles import DEFAULT_ROLE, load_roles, role_prompt_section
 from .mcp_client import McpManager
 from .sessions import (
@@ -47,6 +49,7 @@ from .sessions import (
     save_session,
 )
 from .skills import skills_prompt_section
+from .telemetry import CostRecorder, EvidenceRecorder, JsonlCostSink, JsonlEvidenceLog
 from .tools_registry import load_tools_schema, summarize_tools
 
 
@@ -149,7 +152,12 @@ class Runtime:
         self.handler: HarnessHandler | None = None
         self.verbose = True
         self.tools_schema = load_tools_schema()
+        self.session_id = f"{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:4]}"
+        self.cost = CostRecorder(JsonlCostSink(DATA_ROOT / "events" / "cost.jsonl"), self.session_id)
+        self.evidence = EvidenceRecorder(JsonlEvidenceLog(DATA_ROOT / "events" / "evidence.jsonl"), self.session_id)
         self.llm_clients = load_clients_from_env()
+        for client in self.llm_clients:
+            client.on_call = self.cost
         self.client = self.llm_clients[0]
         self.mcp_manager = McpManager()
         self._init_mcp()
@@ -186,6 +194,7 @@ class Runtime:
         if tier not in self._tier_clients:
             c = make_client_for_model(model)
             if c:
+                c.on_call = self.cost
                 self._tier_clients[tier] = c
         return self._tier_clients.get(tier, self.client)
 
@@ -286,6 +295,18 @@ class Runtime:
         if text == "/deny" or text.startswith("/deny "):
             count = self.gate.deny(text.split()[1:])
             output_queue.put({"done": f"Dropped {count} held action(s)." if count else "Nothing is waiting for approval.", "source": "system"})
+            return None
+
+        if text == "/status":
+            cost = self.cost
+            lines = [
+                f"Session {self.session_id}",
+                f"Role: {self.role_id}   LLM: {type(self.client.backend).__name__}/{getattr(self.client.backend, 'model', 'unknown')}",
+                f"Model calls: {cost.calls}   Tokens: {cost.tokens:,}   Cost: ${cost.total:.4f}",
+            ]
+            if cost.unmetered_calls:
+                lines.append(f"{cost.unmetered_calls} call(s) reported no token usage (e.g. Kiro ACP) and count as $0.")
+            output_queue.put({"done": "\n".join(lines), "source": "system"})
             return None
 
         if text == "/working":
