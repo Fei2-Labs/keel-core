@@ -44,10 +44,57 @@ Keel — a file-steered LLM system for project managers.
 ## LLM Providers
 
 Priority order in `load_clients_from_env()`:
-1. **Kiro ACP** — auto-detects `kiro-cli` on PATH, JSON-RPC over stdin/stdout
+1. **Kiro ACP** — auto-detects `kiro-cli` on PATH, JSON-RPC over stdin/stdout (`core/kiro_acp.py`)
 2. **Anthropic** — `ANTHROPIC_API_KEY` env var
 3. **OpenAI** — `OPENAI_API_KEY` env var
 4. **EchoBackend** — test fallback (always present)
+
+Anthropic, OpenAI and Echo run on the shared `fei2_agent_core.llm` providers. Kiro ACP has no
+core equivalent, so Keel keeps it as an `LLMProvider` of its own. Kiro never runs its own tools (they would skip the approval gate):
+it starts without `--trust-all-tools`, with `--trust-tools=` and a Keel-owned tool-less agent, rejects every
+`session/request_permission`, and aborts the call on any tool-call notification. The `*Backend` classes in
+`core/llm_client.py` only adapt Keel's message/tool shape onto a provider.
+The replayed tool conversation is bounded per call by a token estimate (CJK characters ~1 token each, other
+text ~4 characters per token), system prompt and tool schemas included. Default 80,000 tokens, sized for
+128k-context models; `KEEL_CONTEXT_BUDGET_TOKENS` or `context_budget_tokens` in the config override it
+(the older `KEEL_CONTEXT_BUDGET_CHARS` / `context_budget_chars` still apply as an extra cap in characters).
+Old tool output is shrunk first, then the oldest assistant/result pairs are dropped whole, so
+tool_use/tool_result pairing stays valid. The first user turn and the latest pair are always kept.
+
+## Roles
+
+`agents/*.md` are loaded by `core/roles.py` into `fei2_agent_core.RoleSpec` (id = file stem,
+title = first heading, mission = first paragraph); the file body is the role text. The runtime
+appends the active role's text to the system prompt after `steering/SYSTEM.md`. `orchestrator`
+is the default; `/role <name>` switches it for the session.
+
+## Approval
+
+`core/approval.py` routes every tool call through `fei2_agent_core.decide_approval` (tiers `auto` /
+`notify_after` / `approve_before`). A call that needs approval does not run: it is parked, the loop
+stops with Keel's `ask_user` interruption; `/pending` shows the full payload and `/approve <id>` lets the
+next task run exactly that call once. Keel's own code and config are never a notify-after write target.
+The tier of each tool and the config keys are in `steering/policies.md`.
+
+## Local API access
+
+Every route of `api/server.py` needs `Authorization: Bearer <token>`, the per-install random token in
+`~/.config/keel/api_token` (mode 0600, created on first start; `KEEL_API_TOKEN` overrides it). CORS allows
+only the desktop app (`tauri://localhost`, `http(s)://tauri.localhost`) and the dev UI
+(`http://localhost:1420`); add more with `KEEL_API_CORS_ORIGINS`. The desktop app reads the token via its
+`api_token` command; for `pnpm dev` in a browser run
+`VITE_KEEL_API_TOKEN=$(cat ~/.config/keel/api_token) pnpm dev`. The CLI/TUI use the runtime directly.
+
+## Cost and evidence
+
+Under `<data dir>/events/` (append-only JSONL, created on first use):
+
+- `cost.jsonl` — one `fei2_agent_core.CostEvent` per model call, priced with the core's table
+  (`core/telemetry.py`, `JsonlCostSink`, idempotent by key). `/status` shows the session's calls,
+  tokens and cost. A call whose provider reports no usage (Kiro ACP) is recorded with unit `usage-unreported`
+  (units/amount 0 only because unknown) and `/status` shows it as unknown, not as $0; the echo backend is free.
+- `evidence.jsonl` — one `EvidenceEvent` per tool outcome (`tool.<name>`, project, pass / fail /
+  inconclusive for held or interrupted calls, actor `keel-agent:<role>`).
 
 ## Memory Architecture (Karpathy LLM Wiki)
 
@@ -68,6 +115,16 @@ memory/
     ├── conflict-policy.md
     └── freshness-policy.md
 ```
+
+### Memory behind the core interface
+
+`core/memory_store.py` implements `fei2_agent_core.MemoryStore` over these same files; the layout and
+layer content are unchanged and the memory tools (`search_memory`, `get_global_memory`,
+`append_episode`) still work as before. Global scope (`WORKSPACE`/`global`) = L0–L3, the wiki and
+project-less episodes; project scope (`PROJECT`/`<slug>`) = that project's episodes and `projects/<slug>/`
+text files. Layer and project files are read-only records; `put` appends one episode line (with the
+record's scope, provenance, visibility and idempotency key under `record`) and never edits a layer file.
+`Runtime.memory` holds the store.
 
 ## PM Tools
 

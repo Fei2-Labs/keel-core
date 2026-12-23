@@ -1,14 +1,18 @@
 """Concrete handler for the harness runtime."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
 from pathlib import Path
 from typing import Any
 
+from fei2_agent_core import EvidenceOutcome, PolicyOutcome
+
 from .agent_loop import BaseHandler, StepOutcome
-from .memory import ROOT, get_global_memory, append_episode, log_access, search_memory
+from .approval import ApprovalDetails, Held, build_gate
+from .memory import PROJECTS, ROOT, get_global_memory, append_episode, log_access, search_memory
 from .skills import list_skills, load_skill, create_skill, delete_skill, active_skills_prompt
 from tools import artifacts, ask_user, code_run, file_ops, pm_tools, project_tools, working_memory_tools
 from tools.onboard import onboard_project
@@ -30,6 +34,8 @@ class HarnessHandler(BaseHandler):
         self.artifacts: list[str] = []
         self.tools_used: list[str] = []
         self.errors: list[str] = []
+        self.gate = getattr(runtime, "gate", None) or build_gate()
+        self.notices: list[str] = []
 
     def tool_after_callback(self, tool_name, args, response, ret):
         # Track artifact paths so we can attach them to the episode log when
@@ -219,9 +225,112 @@ class HarnessHandler(BaseHandler):
             next_prompt=self._anchor(skip=args.get("_index", 0) > 0),
         )
 
+    def _expand(self, text: str) -> str:
+        """What the write tools will actually write: `{{file:...}}` references resolved."""
+        try:
+            return file_ops.expand_file_refs(text, base_dir=str(self.cwd))
+        except ValueError:
+            return text  # a bad reference fails the tool itself; nothing is written
+
+    def _approval_details(self, tool_name, args, response) -> ApprovalDetails:
+        if tool_name == "code_run":
+            code_type = args.get("type", "python")
+            code = args.get("code") or args.get("script") or self._extract_block(response, code_type) or ""
+            return ApprovalDetails.build(tool_name, args, code=code, code_type=code_type, cwd=self._abs(args.get("cwd") or "./"))
+        if tool_name == "file_write":
+            content = file_ops.extract_content_block(getattr(response, "content", "") or "") or ""
+            return ApprovalDetails.build(
+                tool_name, args, path=self._abs(args.get("path", "")), mode=args.get("mode", "overwrite"), content=self._expand(content),
+            )
+        if tool_name == "file_patch":
+            patch_args = {**args, "path": self._abs(args.get("path", "")), "new_content": self._expand(str(args.get("new_content", "")))}
+            return ApprovalDetails.build(tool_name, patch_args, path=patch_args["path"])
+        return ApprovalDetails.build(tool_name, args)
+
+    def _held(self, held: Held, reason: str) -> StepOutcome:
+        question = (
+            f"Approval needed [{held.id}] before running {held.summary}. Reason: {reason}. "
+            f"Run /pending to read the full payload (sha256 {held.fingerprint[:16]}), then /approve {held.id} to allow it once, or /deny."
+        )
+        return StepOutcome(ask_user.ask_user(question, [f"/approve {held.id}", "/deny"]), next_prompt="", should_exit=True)
+
+    @staticmethod
+    def _classify(outcome) -> tuple[EvidenceOutcome, str]:
+        data = getattr(outcome, "data", None)
+        if isinstance(data, dict):
+            if data.get("status") == "INTERRUPT":
+                return EvidenceOutcome.INCONCLUSIVE, "waiting for the user"
+            if data.get("status") == "error" or "error" in data:
+                return EvidenceOutcome.FAIL, str(data.get("msg") or data.get("error") or "error")
+        if isinstance(data, str) and data.startswith("Error:"):
+            return EvidenceOutcome.FAIL, data
+        return EvidenceOutcome.PASS, ""
+
+    def _project_of(self, args) -> str | None:
+        slug = args.get("project") or args.get("slug")
+        if isinstance(slug, str) and slug:
+            return slug
+        path = args.get("path")
+        if isinstance(path, str) and path:
+            try:
+                return Path(self._abs(path)).relative_to(PROJECTS.resolve()).parts[0]
+            except (ValueError, IndexError):
+                return None
+        return None
+
+    def _record_evidence(self, tool_name, args, outcome: EvidenceOutcome, detail: str = "") -> None:
+        recorder = getattr(self.runtime, "evidence", None)
+        if recorder is None:
+            return
+        actor = f"keel-agent:{getattr(self.runtime, 'role_id', 'orchestrator')}"
+        try:
+            recorder.tool_outcome(tool_name, self._project_of(args), outcome, actor, detail)
+        except (OSError, ValueError):
+            pass  # evidence must never break a tool call
+
+    def status_footer(self) -> str:
+        """What the user must see after a task: held actions and notify-after side effects."""
+        parts = []
+        if self.gate.pending:
+            lines = [f"- [{held.id}] {held.summary}" for held in self.gate.pending.values()]
+            parts.append(
+                "Approval needed (nothing was run):\n" + "\n".join(lines)
+                + "\nRun /pending to read exactly what would run, then /approve <id> to allow one once, or /deny."
+            )
+        if self.notices:
+            parts.append("Actions taken without asking first:\n" + "\n".join(f"- {n}" for n in self.notices))
+        return ("\n\n" + "\n\n".join(parts)) if parts else ""
+
     def dispatch(self, tool_name, args, response, index=0):
         if tool_name not in ("no_tool", "bad_json") and tool_name not in self.tools_used:
             self.tools_used.append(tool_name)
+        verdict = None
+        if tool_name.startswith("mcp__") or hasattr(self, f"do_{tool_name}"):
+            details = self._approval_details(tool_name, args, response)
+            summary = details.summary
+            verdict = self.gate.policy.evaluate(tool_name, args, cwd=self.cwd, material=details.material)
+            if not self.gate.admit(verdict, details):
+                held = self.gate.held_for(verdict)
+                yield f"[Approval] {summary} held: {verdict.decision.reason}\n"
+                self._record_evidence(tool_name, args, EvidenceOutcome.INCONCLUSIVE, "held: approval needed")
+                return self._held(held, verdict.decision.reason)
+        try:
+            outcome = yield from self._run_tool(tool_name, args, response, index)
+        except Exception as exc:
+            if verdict is not None:
+                self._record_evidence(tool_name, args, EvidenceOutcome.FAIL, f"{type(exc).__name__}: {exc}")
+            raise
+        if verdict is not None and tool_name != "no_tool":
+            self._record_evidence(tool_name, args, *self._classify(outcome))
+        if verdict is not None and verdict.outcome is PolicyOutcome.ALLOW_THEN_NOTIFY:
+            data = getattr(outcome, "data", None)
+            failed = isinstance(data, dict) and (data.get("status") == "error" or "error" in data)
+            if not failed:
+                self.notices.append(details.label)
+                yield f"[Notice] {details.label}\n"
+        return outcome
+
+    def _run_tool(self, tool_name, args, response, index=0):
         # Check if it's an MCP tool call
         if tool_name.startswith("mcp__"):
             mcp = getattr(self.runtime, "mcp_manager", None)

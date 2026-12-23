@@ -5,6 +5,9 @@ import re
 
 from rich.console import Console
 from rich.panel import Panel
+from rich.text import Text
+
+from core.approval import visible_text
 
 from .input import get_user_input, make_session
 from .renderer import TuiRenderer
@@ -15,11 +18,20 @@ _HELP = """\
 [cyan]/clear[/]       Clear screen
 [cyan]/quit[/]        Exit
 [cyan]/llms[/]        List LLM backends
+[cyan]/status[/]      Show role, LLM and session cost
+[cyan]/pending[/]     Show exactly what is held for approval
+[cyan]/approve <id>[/] Allow the held action once ([cyan]/deny[/] drops it)
+[cyan]/role[/]        List roles or select one
 [cyan]/tools[/]       List available tools
 [cyan]/models[/]      Show model routing
 [cyan]/mcp[/]         Show MCP server status
 [cyan]/onboarding[/]  Rerun setup wizard
 [cyan]/doctor[/]      Check for errors"""
+
+
+def print_output(console: Console, text: str) -> None:
+    """Show runtime output literally: no markup, and no control / invisible characters."""
+    console.print(Text(visible_text(text)), highlight=False)
 
 
 def run_tui(runtime, project: str | None = None):
@@ -52,7 +64,7 @@ def run_tui(runtime, project: str | None = None):
             break
 
         # Slash commands
-        if raw.startswith("/"):
+        if raw.startswith("/") and raw.split()[0] != "/approve":  # /approve resumes the agent, so it streams like a task
             if raw == "/help":
                 console.print(Panel(_HELP, title="Commands", border_style="dim", expand=False))
                 continue
@@ -77,11 +89,11 @@ def run_tui(runtime, project: str | None = None):
             output_queue = runtime.put_task(raw, source="user")
             item = output_queue.get(timeout=30)
             if "done" in item:
-                console.print(item["done"])
+                print_output(console, item["done"])
             continue
 
         # Agent task
-        query = f"[project:{project}] {raw}" if project else raw
+        query = f"[project:{project}] {raw}" if project and raw.split()[0] != "/approve" else raw
         console.print(f"[dim]{'─' * 40}[/dim]")
         output_queue = runtime.put_task(query, source="user")
         renderer.show_spinner()

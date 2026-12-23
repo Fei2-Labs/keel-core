@@ -20,12 +20,43 @@ from core.memory import (
 )
 from core.llm_client import load_clients_from_env, _find_kiro_cli
 from core import config as user_config
+from mcp_http import BearerGate
 from core.runtime import Runtime
 from tools import pm_tools, artifacts
 from core.skills import list_skills, load_skill, create_skill, delete_skill
 
+# Where the desktop app (Tauri webview on macOS/Linux/Windows) and the local dev UI (vite) are served from.
+DEFAULT_CORS_ORIGINS = [
+    "tauri://localhost", "http://tauri.localhost", "https://tauri.localhost",
+    "http://localhost:1420", "http://127.0.0.1:1420",
+]
+
+
+def cors_origins() -> list[str]:
+    extra = [o.strip() for o in os.environ.get("KEEL_API_CORS_ORIGINS", "").split(",") if o.strip()]
+    return DEFAULT_CORS_ORIGINS + extra
+
+
+class LocalApiAuth:
+    """Bearer-token gate in front of every route; the token is read (or created) on the first request."""
+
+    def __init__(self, app):
+        self.app = app
+        self._gate = None
+
+    async def __call__(self, scope, receive, send):
+        if self._gate is None:
+            self._gate = BearerGate(self.app, user_config.get_api_token())
+        return await self._gate(scope, receive, send)
+
+
 app = FastAPI(title="Keel API", version="0.1.0")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+# Added first = innermost: CORS (preflight, headers on 401s) runs outside the token check.
+app.add_middleware(LocalApiAuth)
+app.add_middleware(
+    CORSMiddleware, allow_origins=cors_origins(), allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
+)
 
 _clients = None
 _runtime: Runtime | None = None
@@ -316,7 +347,7 @@ class ChatBody(BaseModel):
 def api_chat(body: ChatBody):
     runtime = _get_runtime()
     query = body.message
-    if body.project:
+    if body.project and not query.lstrip().startswith("/"):  # keep slash commands (e.g. /approve <id>) intact
         query = f"[Active project: {body.project}] {query}"
     output_queue = runtime.put_task(query, source="api")
     # Collect the full agent response
@@ -414,6 +445,8 @@ def get_providers():
 
 def start(host: str = "127.0.0.1", port: int = 8457):
     import uvicorn
+    print(f"Keel API token: {user_config.API_TOKEN_PATH} (send it as 'Authorization: Bearer <token>')")
+    user_config.get_api_token()
     uvicorn.run(app, host=host, port=port)
 
 

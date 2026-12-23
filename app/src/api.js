@@ -1,8 +1,30 @@
+import { invoke } from "@tauri-apps/api/core";
+
 const BASE = "http://127.0.0.1:8457";
 
+// The API needs the per-install bearer token (~/.config/keel/api_token). The desktop app reads it
+// through the `api_token` Tauri command; the browser dev UI gets it from VITE_KEEL_API_TOKEN.
+let tokenPromise = null;
+function apiToken() {
+  if (!tokenPromise) {
+    const read = window.__TAURI_INTERNALS__
+      ? invoke("api_token")
+      : Promise.resolve(import.meta.env.VITE_KEEL_API_TOKEN || "");
+    tokenPromise = read.then((t) => {
+      if (!t) tokenPromise = null; // not there yet (server not started): try again next request
+      return t;
+    }, (err) => {
+      tokenPromise = null;
+      throw err;
+    });
+  }
+  return tokenPromise;
+}
+
 async function request(path, opts = {}) {
+  const token = await apiToken();
   const res = await fetch(`${BASE}${path}`, {
-    headers: { "Content-Type": "application/json", ...opts.headers },
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...opts.headers },
     ...opts,
   });
   if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);

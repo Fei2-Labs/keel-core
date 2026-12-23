@@ -23,6 +23,7 @@ projects/*/.local/
 projects/*/notes/raw/
 memory/raw/
 memory/L4_episodes/*.jsonl
+events/*.jsonl
 projects/*/deliverables/
 !projects/example-alpha-launch/deliverables/
 

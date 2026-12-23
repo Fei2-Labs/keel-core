@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import threading
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -21,17 +22,24 @@ _SLASH_HELP = """Slash commands:
   /sessions                 List saved sessions.
   /working                  Show current working memory slots.
   /llms / /llm N            List or switch LLM clients.
+  /status                   Show the session's role, LLM, model calls and cost.
+  /pending                  Show the full payload of every action held for approval.
+  /approve <id>             Allow the held action with that id, once.
+  /deny [id]                Drop one (or all) held actions.
+  /role [name]              List roles or select the active one (default: orchestrator).
   /tools                    Show available tool schemas.
   /mcp                      Show MCP server status.
   /models                   Show/set model routing by tier.
   /help                     This message."""
 
 from .agent_loop import agent_runner_loop
+from .approval import build_gate
 from .config import get_model_routing, set_model_routing
 from .crystallize import should_crystallize, crystallize, match_skill_for_query
 from .handler import HarnessHandler
 from .llm_client import load_clients_from_env, make_client_for_model
-from .memory import ROOT, append_episode, get_global_memory
+from .memory import DATA_ROOT, ROOT, append_episode, get_global_memory
+from .roles import DEFAULT_ROLE, load_roles, role_prompt_section
 from .mcp_client import McpManager
 from .sessions import (
     compact_history,
@@ -41,10 +49,13 @@ from .sessions import (
     save_session,
 )
 from .skills import skills_prompt_section
+from .memory_store import default_store
+from .telemetry import CostRecorder, EvidenceRecorder, JsonlCostSink, JsonlEvidenceLog
 from .tools_registry import load_tools_schema, summarize_tools
 
 
 SCRIPT_DIR = ROOT
+APPROVER_SOURCES = {"user", "api"}  # a person at the CLI/TUI or in the (authenticated) desktop app
 
 
 def _read_if_exists(path: Path) -> str:
@@ -70,12 +81,15 @@ def _trellis_prompt_context() -> str:
     return "\n\n".join(parts)
 
 
-def get_system_prompt() -> str:
+def get_system_prompt(role_id: str = DEFAULT_ROLE) -> str:
     system_md = _read_if_exists(ROOT / "steering" / "SYSTEM.md")
     constitution_md = _read_if_exists(ROOT / "steering" / "CONSTITUTION.md")
     agents_md = _read_if_exists(ROOT / "steering" / "AGENTS.md")
     trellis_md = _trellis_prompt_context()
     parts = [system_md.strip()]
+    role_md = role_prompt_section(role_id)
+    if role_md:
+        parts.append(role_md)
     if constitution_md:
         parts.append("\n## Constitution\n" + constitution_md.strip())
     if agents_md:
@@ -133,11 +147,19 @@ class Runtime:
         self.is_running = False
         self.stop_sig = False
         self.llm_no = 0
+        self.role_id = DEFAULT_ROLE
+        self.gate = build_gate()
         self.inc_out = False
         self.handler: HarnessHandler | None = None
         self.verbose = True
         self.tools_schema = load_tools_schema()
+        self.memory = default_store()
+        self.session_id = f"{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:4]}"
+        self.cost = CostRecorder(JsonlCostSink(DATA_ROOT / "events" / "cost.jsonl"), self.session_id)
+        self.evidence = EvidenceRecorder(JsonlEvidenceLog(DATA_ROOT / "events" / "evidence.jsonl"), self.session_id)
         self.llm_clients = load_clients_from_env()
+        for client in self.llm_clients:
+            client.on_call = self.cost
         self.client = self.llm_clients[0]
         self.mcp_manager = McpManager()
         self._init_mcp()
@@ -174,6 +196,7 @@ class Runtime:
         if tier not in self._tier_clients:
             c = make_client_for_model(model)
             if c:
+                c.on_call = self.cost
                 self._tier_clients[tier] = c
         return self._tier_clients.get(tier, self.client)
 
@@ -202,7 +225,7 @@ class Runtime:
             self.handler.working.update(cleaned)
         self._working_carryover = dict(cleaned)
 
-    def _handle_slash(self, raw: str, output_queue: queue.Queue) -> str | None:
+    def _handle_slash(self, raw: str, output_queue: queue.Queue, source: str = "user") -> str | None:
         if not raw.startswith("/"):
             return raw
         text = raw.strip()
@@ -229,6 +252,64 @@ class Runtime:
         if match:
             self.next_llm(int(match.group(1)))
             output_queue.put({"done": f"Switched to LLM #{self.llm_no}", "source": "system"})
+            return None
+
+        if text == "/role" or text.startswith("/role "):
+            roles = load_roles()
+            wanted = text[len("/role"):].strip()
+            if not wanted:
+                lines = ["Roles (* = active):"]
+                lines += [f"  {'*' if rid == self.role_id else ' '} {rid:<16} {role.spec.mission[:70]}" for rid, role in roles.items()]
+                output_queue.put({"done": "\n".join(lines), "source": "system"})
+            elif wanted not in roles:
+                output_queue.put({"done": f"Unknown role '{wanted}'. Available: {', '.join(roles) or '(none)'}", "source": "system"})
+            else:
+                self.role_id = wanted
+                output_queue.put({"done": f"Active role: {wanted} (applies from the next message)", "source": "system"})
+            return None
+
+        if text == "/pending":
+            held = list(self.gate.pending.values())
+            body = "\n\n".join(h.describe() for h in held) if held else "Nothing is waiting for approval."
+            output_queue.put({"done": body, "source": "system"})
+            return None
+
+        if text == "/approve" or text.startswith("/approve "):
+            ids = text.split()[1:]
+            if source not in APPROVER_SOURCES:
+                output_queue.put({"done": f"/approve is not accepted from '{source}'; a person must approve it.", "source": "system"})
+                return None
+            if not self.gate.pending:
+                output_queue.put({"done": "Nothing is waiting for approval.", "source": "system"})
+                return None
+            if not ids:
+                waiting = ", ".join(h.id for h in self.gate.pending.values())
+                output_queue.put({"done": f"Say which action: /approve <id> (waiting: {waiting}). /pending shows what each one would do.", "source": "system"})
+                return None
+            approved, unknown = self.gate.approve(ids)
+            if unknown:
+                output_queue.put({"done": f"No held action with id {', '.join(unknown)}. Nothing was approved." if not approved else f"Unknown id(s) ignored: {', '.join(unknown)}.", "source": "system"})
+            if not approved:
+                return None
+            steps = "\n\n".join(h.retry for h in approved)
+            return "[System] The user approved the held action(s). Perform exactly the following now, then continue the original task:\n\n" + steps
+
+        if text == "/deny" or text.startswith("/deny "):
+            count = self.gate.deny(text.split()[1:])
+            output_queue.put({"done": f"Dropped {count} held action(s)." if count else "Nothing is waiting for approval.", "source": "system"})
+            return None
+
+        if text == "/status":
+            cost = self.cost
+            lines = [
+                f"Session {self.session_id}",
+                f"Role: {self.role_id}   LLM: {type(self.client.backend).__name__}/{getattr(self.client.backend, 'model', 'unknown')}",
+                f"Model calls: {cost.calls}   Tokens: {cost.tokens:,}   Cost: ${cost.total:.4f}",
+            ]
+            if cost.unknown_calls:
+                lines[-1] += f"  (+ {cost.unknown_calls} call(s) of unknown cost)"
+                lines.append(f"Unknown: {cost.unknown_calls} call(s) reported no usage (e.g. Kiro ACP), so the cost above covers only the calls that did.")
+            output_queue.put({"done": "\n".join(lines), "source": "system"})
             return None
 
         if text == "/working":
@@ -337,15 +418,16 @@ class Runtime:
     def run_forever(self):
         while True:
             task = self.task_queue.get()
-            raw_query = self._handle_slash(task["query"], task["output"])
+            raw_query = self._handle_slash(task["query"], task["output"], task["source"])
             if raw_query is None:
                 self.task_queue.task_done()
                 continue
             source = task["source"]
             output_queue = task["output"]
             self.is_running = True
+            self.gate.start_task()
             self.history.append(f"[USER] {raw_query.replace(chr(10), ' ')[:200]}")
-            system_prompt = get_system_prompt() + getattr(self.client.backend, "extra_sys_prompt", "")
+            system_prompt = get_system_prompt(self.role_id) + getattr(self.client.backend, "extra_sys_prompt", "")
             # Recall crystallized skills that match this query
             recalled_skill = match_skill_for_query(raw_query)
             if recalled_skill:
@@ -376,7 +458,7 @@ class Runtime:
                         last = len(full)
                 if self.inc_out and last < len(full):
                     output_queue.put({"next": full[last:], "source": source})
-                output_queue.put({"done": full, "source": source})
+                output_queue.put({"done": full + handler.status_footer(), "source": source})
                 self.history = handler.history_info
                 if handler.errors:
                     outcome = "partial" if handler.tools_used else "failure"
@@ -406,6 +488,7 @@ class Runtime:
                     errors=handler.errors + [f"{type(exc).__name__}: {exc}"],
                 )
             finally:
+                self.gate.end_task()
                 self.is_running = False
                 self.stop_sig = False
                 self.task_queue.task_done()
