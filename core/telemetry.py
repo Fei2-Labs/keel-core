@@ -17,6 +17,9 @@ from fei2_agent_core import CostEvent, EvidenceEvent, EvidenceOutcome
 from fei2_agent_core.llm import estimate_cost
 
 UNPRICED_PROVIDERS = frozenset({"echo"})  # test backend: tokens are counted, nothing is charged
+# CostEvent has no "unknown" field, so a call whose provider reported no usage (e.g. Kiro ACP) is recorded
+# with this unit instead of "tokens": units and amount are 0 only because they are unknown.
+UNREPORTED_UNIT = "usage-unreported"
 
 
 class _KeyedJsonl:
@@ -121,7 +124,7 @@ class CostRecorder:
         self._seq = 0
         self.calls = 0
         self.tokens = 0
-        self.unmetered_calls = 0  # calls whose provider reported no token usage (e.g. Kiro ACP)
+        self.unknown_calls = 0  # calls whose provider reported no usage (e.g. Kiro ACP): cost unknown, not $0
         self.total = Decimal(0)
 
     def __call__(self, response) -> None:
@@ -129,11 +132,12 @@ class CostRecorder:
         if not provider:
             return  # no model call was made (e.g. a transport error reported as text)
         tokens = response.input_tokens + response.output_tokens
-        usd = 0.0 if provider in UNPRICED_PROVIDERS else estimate_cost(response.model, response.input_tokens, response.output_tokens)
+        unknown = tokens == 0 and provider not in UNPRICED_PROVIDERS
+        usd = 0.0 if unknown or provider in UNPRICED_PROVIDERS else estimate_cost(response.model, response.input_tokens, response.output_tokens)
         with self._lock:
             self._seq += 1
             event = CostEvent(
-                id=uuid.uuid4().hex, provider=provider, unit="tokens", units=Decimal(tokens),
+                id=uuid.uuid4().hex, provider=provider, unit=UNREPORTED_UNIT if unknown else "tokens", units=Decimal(tokens),
                 amount=Decimal(str(usd)).quantize(Decimal("0.00000001")), currency="USD",
                 occurred_at=datetime.now(timezone.utc), idempotency_key=f"{self.session_id}:{self._seq}",
                 work_item_id=f"keel-session:{self.session_id}",
@@ -141,7 +145,7 @@ class CostRecorder:
             if self.sink.record(event):
                 self.calls += 1
                 self.tokens += tokens
-                self.unmetered_calls += tokens == 0
+                self.unknown_calls += unknown
                 self.total += event.amount
 
 

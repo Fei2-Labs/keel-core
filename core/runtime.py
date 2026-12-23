@@ -304,8 +304,9 @@ class Runtime:
                 f"Role: {self.role_id}   LLM: {type(self.client.backend).__name__}/{getattr(self.client.backend, 'model', 'unknown')}",
                 f"Model calls: {cost.calls}   Tokens: {cost.tokens:,}   Cost: ${cost.total:.4f}",
             ]
-            if cost.unmetered_calls:
-                lines.append(f"{cost.unmetered_calls} call(s) reported no token usage (e.g. Kiro ACP) and count as $0.")
+            if cost.unknown_calls:
+                lines[-1] += f"  (+ {cost.unknown_calls} call(s) of unknown cost)"
+                lines.append(f"Unknown: {cost.unknown_calls} call(s) reported no usage (e.g. Kiro ACP), so the cost above covers only the calls that did.")
             output_queue.put({"done": "\n".join(lines), "source": "system"})
             return None
 

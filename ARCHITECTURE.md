@@ -91,7 +91,8 @@ Under `<data dir>/events/` (append-only JSONL, created on first use):
 
 - `cost.jsonl` — one `fei2_agent_core.CostEvent` per model call, priced with the core's table
   (`core/telemetry.py`, `JsonlCostSink`, idempotent by key). `/status` shows the session's calls,
-  tokens and cost. Providers that report no tokens (Kiro ACP) count as $0; the echo backend is free.
+  tokens and cost. A call whose provider reports no usage (Kiro ACP) is recorded with unit `usage-unreported`
+  (units/amount 0 only because unknown) and `/status` shows it as unknown, not as $0; the echo backend is free.
 - `evidence.jsonl` — one `EvidenceEvent` per tool outcome (`tool.<name>`, project, pass / fail /
   inconclusive for held or interrupted calls, actor `keel-agent:<role>`).
 

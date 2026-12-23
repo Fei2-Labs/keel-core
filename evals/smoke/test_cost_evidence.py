@@ -92,7 +92,7 @@ class CostPerModelCallTests(TempDirCase):
         self.assertEqual({e.idempotency_key for e in (first, second)}, {"s1:1", "s1:2"})
         self.assertEqual((recorder.calls, recorder.tokens, recorder.total), (2, 10, first.amount + second.amount))
 
-    def test_echo_is_free_and_kiro_without_usage_counts_as_unmetered(self):
+    def test_echo_is_free_and_kiro_without_usage_is_marked_unknown(self):
         sink = JsonlCostSink(self.dir / "cost.jsonl")
         recorder = CostRecorder(sink, "s1")
         list(self.client(EchoBackend(), recorder).chat([{"role": "user", "content": "hello there"}]))
@@ -107,8 +107,11 @@ class CostPerModelCallTests(TempDirCase):
         self.assertEqual(echo.provider, "echo")
         self.assertGreater(echo.units, 0)  # tokens are counted, nothing is charged
         self.assertEqual(echo.amount, Decimal(0))
+        self.assertEqual((echo.unit, kiro_event.unit), ("tokens", "usage-unreported"))  # unknown is not "free"
         self.assertEqual((kiro_event.provider, kiro_event.units, kiro_event.amount), ("kiro-acp", Decimal(0), Decimal(0)))
-        self.assertEqual(recorder.unmetered_calls, 1)
+        self.assertEqual(recorder.unknown_calls, 1)
+        reread = JsonlCostSink(sink.path).events()
+        self.assertEqual([e.unit for e in reread], ["tokens", "usage-unreported"])
 
     def test_a_transport_error_reported_as_text_is_not_a_model_call(self):
         sink = JsonlCostSink(self.dir / "cost.jsonl")
@@ -134,6 +137,21 @@ class StatusCommandTests(TempDirCase):
         text = out.get_nowait()["done"]
         self.assertIn(runtime.session_id, text)
         self.assertIn("Model calls: 1   Tokens: 1,000,000   Cost: $3.0000", text)
+
+
+    def test_status_says_unknown_when_a_call_reported_no_usage(self):
+        from core.runtime import Runtime
+
+        runtime = Runtime()
+        runtime.cost = CostRecorder(JsonlCostSink(self.dir / "cost.jsonl"), runtime.session_id)
+        runtime.cost(FakeResponse("x", provider="kiro-acp", model="kiro"))
+        runtime.cost(FakeResponse("x", provider="anthropic", model="claude-sonnet-4-20250514", input_tokens=1_000_000))
+        out: queue.Queue = queue.Queue()
+        runtime._handle_slash("/status", out)
+        text = out.get_nowait()["done"]
+        self.assertIn("Cost: $3.0000  (+ 1 call(s) of unknown cost)", text)
+        self.assertIn("Unknown: 1 call(s)", text)
+        self.assertNotIn("$0.0000", text)
 
 
 class EvidenceTests(TempDirCase):
