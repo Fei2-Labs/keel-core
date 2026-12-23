@@ -25,6 +25,10 @@ from .kiro_acp import KiroAcpProvider, KiroSessionError
 
 REQUEST_TIMEOUT_SECONDS = 300
 NO_TOOL_OUTPUT = "(no output)"
+CONTINUE_PROMPT = "(continue)"
+DEFAULT_CONTEXT_BUDGET_CHARS = 300_000  # ~75k tokens of replayed conversation; KEEL_CONTEXT_BUDGET_CHARS overrides
+OLD_RESULT_CHARS = 800
+RECENT_MESSAGES_KEPT_WHOLE = 6
 
 
 @dataclass
@@ -101,8 +105,8 @@ class ProviderBackend:
             self._conversation = []
             self._pending_tool_ids = []
             self._system = "\n\n".join(_text(m.get("content", "")) for m in messages if m.get("role") == "system")
-        mark = len(self._conversation)
-        self._conversation.extend(self._to_native(messages))
+        added = self._to_native(messages)
+        self._conversation = bound_conversation(self._conversation + added, _context_budget(), len(self._system))
         try:
             response = self.provider.complete_with_tools(ProviderRequest(
                 model=self._model(),
@@ -115,10 +119,11 @@ class ProviderBackend:
                 ],
             ))
         except Exception:
-            del self._conversation[mark:]
+            del self._conversation[len(self._conversation) - len(added):]
             raise
-        if response.raw_assistant_message is not None:
-            self._conversation.append(response.raw_assistant_message)
+        assistant = _clean_assistant(response.raw_assistant_message)
+        if assistant is not None:
+            self._conversation.append(assistant)
         self._pending_tool_ids = [call.call_id for call in response.tool_calls]
         return FakeResponse(
             content=response.text,
@@ -129,35 +134,121 @@ class ProviderBackend:
         )
 
     def _to_native(self, messages) -> list[dict]:
-        """Convert Keel messages to provider-native turns, answering every pending tool call."""
+        """Convert Keel messages to provider-native turns, answering every pending tool call.
+
+        Providers reject whitespace-only text, so a bare "\\n" next prompt never becomes a block.
+        """
         turns: list[dict] = []
         for message in messages:
             role = message.get("role", "user")
             if role == "system":
                 continue
-            content = message.get("content", "")
+            content = _non_blank(message.get("content", ""))
             results = list(message.get("tool_results") or [])
             if role == "user" and self._pending_tool_ids:
                 answered = {r.get("tool_use_id") for r in results}
                 results += [{"tool_use_id": i, "content": NO_TOOL_OUTPUT} for i in self._pending_tool_ids if i not in answered]
                 self._pending_tool_ids = []
+            results = [
+                {"tool_use_id": r.get("tool_use_id", ""), "content": r.get("content") if _non_blank(r.get("content", "")) else NO_TOOL_OUTPUT}
+                for r in results
+            ]
             if self.tool_result_style == "anthropic":
                 if results:
-                    blocks = [
-                        {"type": "tool_result", "tool_use_id": r.get("tool_use_id", ""), "content": r.get("content", "")}
-                        for r in results
-                    ]
+                    blocks = [{"type": "tool_result", "tool_use_id": r["tool_use_id"], "content": r["content"]} for r in results]
                     if isinstance(content, str):
                         if content:
                             blocks.append({"type": "text", "text": content})
                     else:
                         blocks.extend(content)
                     content = blocks
-                turns.append({"role": role, "content": content})
+                if content:
+                    turns.append({"role": role, "content": content})
+                elif role == "user":
+                    turns.append({"role": role, "content": CONTINUE_PROMPT})
             else:
-                turns.extend({"role": "tool", "tool_call_id": r.get("tool_use_id", ""), "content": r.get("content", "")} for r in results)
-                turns.append({"role": role, "content": content})
+                turns.extend({"role": "tool", "tool_call_id": r["tool_use_id"], "content": r["content"]} for r in results)
+                if content or not results:
+                    turns.append({"role": role, "content": content or CONTINUE_PROMPT})
         return turns
+
+
+def _non_blank(content):
+    """Content with whitespace-only text removed ("" / [] when nothing is left)."""
+    if isinstance(content, str):
+        return content if content.strip() else ""
+    if isinstance(content, list):
+        return [b for b in content if not (isinstance(b, dict) and b.get("type") == "text" and not str(b.get("text", "")).strip())]
+    return content or ""
+
+
+def _clean_assistant(message):
+    """The assistant turn to replay, or None when it is empty (providers reject empty turns)."""
+    if not isinstance(message, dict):
+        return message
+    content = _non_blank(message.get("content", ""))
+    if not content and not message.get("tool_calls"):
+        return None
+    return {**message, "content": content}
+
+
+def _context_budget() -> int:
+    raw = os.environ.get("KEEL_CONTEXT_BUDGET_CHARS")
+    if raw is None:
+        try:
+            from .config import load_config
+            raw = load_config().get("context_budget_chars")
+        except Exception:
+            raw = None
+    try:
+        return max(int(raw), 20_000) if raw is not None else DEFAULT_CONTEXT_BUDGET_CHARS
+    except (TypeError, ValueError):
+        return DEFAULT_CONTEXT_BUDGET_CHARS
+
+
+def _size(messages) -> int:
+    return len(json.dumps(messages, ensure_ascii=False, default=str))
+
+
+def _shrink(value, limit=OLD_RESULT_CHARS):
+    if isinstance(value, str) and len(value) > limit:
+        return value[: limit // 2] + "\n...[older output truncated]...\n" + value[-limit // 2:]
+    return value
+
+
+def bound_conversation(messages: list[dict], budget: int, fixed_chars: int = 0) -> list[dict]:
+    """Keep what is sent per call under `budget` chars without breaking tool_use/tool_result pairs.
+
+    First shrink old tool output and old prompts (the working-memory anchor in the newest turn
+    carries their summary); if that is not enough, drop the oldest assistant+result groups whole.
+    The first user turn and the latest group (an assistant turn and the results answering it)
+    are always kept.
+    """
+    if _size(messages) + fixed_chars <= budget:
+        return messages
+    keep = min(len(messages), RECENT_MESSAGES_KEPT_WHOLE)
+    out = []
+    for index, message in enumerate(messages):
+        if index == 0 or index >= len(messages) - keep:
+            out.append(message)
+            continue
+        message = dict(message)
+        content = message.get("content")
+        if isinstance(content, str) and message.get("role") != "assistant":
+            message["content"] = _shrink(content)
+        elif isinstance(content, list):
+            message["content"] = [
+                {**b, "content": _shrink(b.get("content"))} if isinstance(b, dict) and b.get("type") == "tool_result"
+                else {**b, "text": _shrink(b.get("text"))} if isinstance(b, dict) and b.get("type") == "text" and message.get("role") != "assistant"
+                else b
+                for b in content
+            ]
+        out.append(message)
+    starts = [i for i, m in enumerate(out) if m.get("role") == "assistant"]
+    while len(starts) > 1 and _size(out) + fixed_chars > budget:
+        del out[starts[0]:starts[1]]
+        starts = [i for i, m in enumerate(out) if m.get("role") == "assistant"]
+    return out
 
 
 class EchoBackend(ProviderBackend):

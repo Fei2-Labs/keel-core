@@ -52,6 +52,10 @@ Priority order in `load_clients_from_env()`:
 Anthropic, OpenAI and Echo run on the shared `fei2_agent_core.llm` providers. Kiro ACP has no
 core equivalent, so Keel keeps it as an `LLMProvider` of its own. The `*Backend` classes in
 `core/llm_client.py` only adapt Keel's message/tool shape onto a provider.
+The replayed tool conversation is bounded per call (default 300k chars; `KEEL_CONTEXT_BUDGET_CHARS` or
+`context_budget_chars` in the config): old tool output is shrunk first, then the oldest assistant/result
+pairs are dropped whole, so tool_use/tool_result pairing stays valid. The first user turn and the latest
+pair are always kept.
 
 ## Memory Architecture (Karpathy LLM Wiki)
 

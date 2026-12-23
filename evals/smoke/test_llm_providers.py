@@ -190,6 +190,104 @@ class OpenAIBackendTests(unittest.TestCase):
         self.assertEqual((messages[3]["tool_call_id"], messages[3]["content"]), ("call_1", "hello"))
 
 
+def assert_valid_anthropic(test, messages):
+    """What Anthropic enforces: no blank text or empty turns, tool_use/tool_result pairs intact."""
+    test.assertEqual(messages[0]["role"], "user")
+    previous_ids: set[str] = set()
+    for message in messages:
+        content = message["content"]
+        test.assertTrue(content, f"empty {message['role']} message")
+        if isinstance(content, str):
+            test.assertTrue(content.strip(), "blank text")
+            continue
+        for block in content:
+            if block["type"] == "text":
+                test.assertTrue(block["text"].strip(), "whitespace-only text block")
+        if message["role"] == "assistant":
+            previous_ids = {b["id"] for b in content if b["type"] == "tool_use"}
+        else:
+            answered = {b["tool_use_id"] for b in content if b["type"] == "tool_result"}
+            test.assertEqual(answered, previous_ids, "tool_result without its tool_use (or the reverse)")
+            previous_ids = set()
+
+
+class ToolErrorTurnTests(unittest.TestCase):
+    def _backend(self, replies):
+        backend = AnthropicBackend("k")
+        fake = FakeAnthropic(replies)
+        backend.provider = AnthropicProvider(client=fake)
+        return backend, fake
+
+    def test_a_bare_newline_prompt_after_a_tool_error_sends_no_blank_text_block(self):
+        backend, fake = self._backend([anthropic_reply("", "tu_1"), anthropic_reply("done")])
+        backend.create_response(SYSTEM_AND_USER, tools=TOOLS)
+        backend.create_response([{"role": "user", "content": "\n", "tool_results": [{"tool_use_id": "tu_1", "content": "{'status': 'error'}"}]}], tools=TOOLS)
+        assert_valid_anthropic(self, fake.requests[1]["messages"])
+        self.assertEqual([b["type"] for b in fake.requests[1]["messages"][2]["content"]], ["tool_result"])
+
+    def test_a_blank_model_reply_is_never_replayed_as_an_empty_assistant_turn(self):
+        backend, fake = self._backend([anthropic_reply(""), anthropic_reply("fixed")])
+        backend.create_response(SYSTEM_AND_USER, tools=TOOLS)
+        backend.create_response([{"role": "user", "content": "[System] Blank response — regenerate and call a tool."}], tools=TOOLS)
+        assert_valid_anthropic(self, fake.requests[1]["messages"])
+
+    def test_blank_user_turn_without_results_gets_a_placeholder_not_a_blank(self):
+        backend, fake = self._backend([anthropic_reply("a"), anthropic_reply("b")])
+        backend.create_response(SYSTEM_AND_USER, tools=TOOLS)
+        backend.create_response([{"role": "user", "content": "\n"}], tools=TOOLS)
+        assert_valid_anthropic(self, fake.requests[1]["messages"])
+
+
+class ConversationBudgetTests(unittest.TestCase):
+    TURNS, RESULT_CHARS, BUDGET = 70, 10_000, 120_000
+
+    def _run_anthropic(self):
+        replies = [anthropic_reply("", f"tu_{i}") for i in range(self.TURNS)] + [anthropic_reply("done")]
+        backend = AnthropicBackend("k")
+        fake = FakeAnthropic(replies)
+        backend.provider = AnthropicProvider(client=fake)
+        backend.create_response(SYSTEM_AND_USER, tools=TOOLS)
+        for i in range(self.TURNS):
+            anchor = f"### [WORKING MEMORY]\n<history>\n{'x' * 2000}\n</history>"
+            backend.create_response([{"role": "user", "content": anchor, "tool_results": [{"tool_use_id": f"tu_{i}", "content": "r" * self.RESULT_CHARS}]}], tools=TOOLS)
+        return fake
+
+    def test_a_70_turn_run_with_10k_results_stays_under_the_budget_with_pairs_intact(self):
+        with patch.dict(os.environ, {"KEEL_CONTEXT_BUDGET_CHARS": str(self.BUDGET)}):
+            fake = self._run_anthropic()
+        self.assertEqual(len(fake.requests), self.TURNS + 1)
+        for request in fake.requests:
+            self.assertLessEqual(len(json.dumps(request["messages"])) + len(request["system"]), self.BUDGET)
+            assert_valid_anthropic(self, request["messages"])
+        last = fake.requests[-1]["messages"]
+        self.assertEqual(last[0]["content"], "read a.txt")  # the first user turn survives
+        self.assertIn(f"tu_{self.TURNS - 1}", json.dumps(last[-1]))  # so does the newest result
+
+    def test_without_a_budget_the_old_behaviour_is_unbounded_proving_the_test_bites(self):
+        with patch.dict(os.environ, {"KEEL_CONTEXT_BUDGET_CHARS": str(10**9)}):
+            fake = self._run_anthropic()
+        self.assertGreater(len(json.dumps(fake.requests[-1]["messages"])), 5 * self.BUDGET)
+
+    def test_openai_pairs_stay_intact_under_the_budget(self):
+        replies = [openai_reply("", f"call_{i}") for i in range(30)] + [openai_reply("done")]
+        backend = OpenAIBackend("k")
+        fake = FakeOpenAI(replies)
+        backend.provider = OpenAICompatibleProvider(client=fake)
+        with patch.dict(os.environ, {"KEEL_CONTEXT_BUDGET_CHARS": "60000"}):
+            backend.create_response(SYSTEM_AND_USER, tools=TOOLS)
+            for i in range(30):
+                backend.create_response([{"role": "user", "content": "next", "tool_results": [{"tool_use_id": f"call_{i}", "content": "r" * 10_000}]}], tools=TOOLS)
+        for request in fake.requests:
+            messages = request["messages"]
+            self.assertLessEqual(len(json.dumps(messages)), 60_000)
+            offered: set[str] = set()
+            for message in messages:
+                if message["role"] == "assistant":
+                    offered = {c["id"] for c in message.get("tool_calls", [])}
+                elif message["role"] == "tool":
+                    self.assertIn(message["tool_call_id"], offered)
+
+
 class AutoDetectTests(unittest.TestCase):
     def test_order_is_kiro_anthropic_openai_echo(self):
         with tempfile.TemporaryDirectory() as tmp:
