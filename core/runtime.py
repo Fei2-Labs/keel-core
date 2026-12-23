@@ -21,6 +21,7 @@ _SLASH_HELP = """Slash commands:
   /sessions                 List saved sessions.
   /working                  Show current working memory slots.
   /llms / /llm N            List or switch LLM clients.
+  /role [name]              List roles or select the active one (default: orchestrator).
   /tools                    Show available tool schemas.
   /mcp                      Show MCP server status.
   /models                   Show/set model routing by tier.
@@ -32,6 +33,7 @@ from .crystallize import should_crystallize, crystallize, match_skill_for_query
 from .handler import HarnessHandler
 from .llm_client import load_clients_from_env, make_client_for_model
 from .memory import ROOT, append_episode, get_global_memory
+from .roles import DEFAULT_ROLE, load_roles, role_prompt_section
 from .mcp_client import McpManager
 from .sessions import (
     compact_history,
@@ -70,12 +72,15 @@ def _trellis_prompt_context() -> str:
     return "\n\n".join(parts)
 
 
-def get_system_prompt() -> str:
+def get_system_prompt(role_id: str = DEFAULT_ROLE) -> str:
     system_md = _read_if_exists(ROOT / "steering" / "SYSTEM.md")
     constitution_md = _read_if_exists(ROOT / "steering" / "CONSTITUTION.md")
     agents_md = _read_if_exists(ROOT / "steering" / "AGENTS.md")
     trellis_md = _trellis_prompt_context()
     parts = [system_md.strip()]
+    role_md = role_prompt_section(role_id)
+    if role_md:
+        parts.append(role_md)
     if constitution_md:
         parts.append("\n## Constitution\n" + constitution_md.strip())
     if agents_md:
@@ -133,6 +138,7 @@ class Runtime:
         self.is_running = False
         self.stop_sig = False
         self.llm_no = 0
+        self.role_id = DEFAULT_ROLE
         self.inc_out = False
         self.handler: HarnessHandler | None = None
         self.verbose = True
@@ -229,6 +235,20 @@ class Runtime:
         if match:
             self.next_llm(int(match.group(1)))
             output_queue.put({"done": f"Switched to LLM #{self.llm_no}", "source": "system"})
+            return None
+
+        if text == "/role" or text.startswith("/role "):
+            roles = load_roles()
+            wanted = text[len("/role"):].strip()
+            if not wanted:
+                lines = ["Roles (* = active):"]
+                lines += [f"  {'*' if rid == self.role_id else ' '} {rid:<16} {role.spec.mission[:70]}" for rid, role in roles.items()]
+                output_queue.put({"done": "\n".join(lines), "source": "system"})
+            elif wanted not in roles:
+                output_queue.put({"done": f"Unknown role '{wanted}'. Available: {', '.join(roles) or '(none)'}", "source": "system"})
+            else:
+                self.role_id = wanted
+                output_queue.put({"done": f"Active role: {wanted} (applies from the next message)", "source": "system"})
             return None
 
         if text == "/working":
@@ -345,7 +365,7 @@ class Runtime:
             output_queue = task["output"]
             self.is_running = True
             self.history.append(f"[USER] {raw_query.replace(chr(10), ' ')[:200]}")
-            system_prompt = get_system_prompt() + getattr(self.client.backend, "extra_sys_prompt", "")
+            system_prompt = get_system_prompt(self.role_id) + getattr(self.client.backend, "extra_sys_prompt", "")
             # Recall crystallized skills that match this query
             recalled_skill = match_skill_for_query(raw_query)
             if recalled_skill:

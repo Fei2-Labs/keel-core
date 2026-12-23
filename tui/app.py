@@ -15,6 +15,7 @@ _HELP = """\
 [cyan]/clear[/]       Clear screen
 [cyan]/quit[/]        Exit
 [cyan]/llms[/]        List LLM backends
+[cyan]/role[/]        List roles or select one
 [cyan]/tools[/]       List available tools
 [cyan]/models[/]      Show model routing
 [cyan]/mcp[/]         Show MCP server status

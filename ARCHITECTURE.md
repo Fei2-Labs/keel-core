@@ -61,6 +61,13 @@ text ~4 characters per token), system prompt and tool schemas included. Default 
 Old tool output is shrunk first, then the oldest assistant/result pairs are dropped whole, so
 tool_use/tool_result pairing stays valid. The first user turn and the latest pair are always kept.
 
+## Roles
+
+`agents/*.md` are loaded by `core/roles.py` into `fei2_agent_core.RoleSpec` (id = file stem,
+title = first heading, mission = first paragraph); the file body is the role text. The runtime
+appends the active role's text to the system prompt after `steering/SYSTEM.md`. `orchestrator`
+is the default; `/role <name>` switches it for the session.
+
 ## Memory Architecture (Karpathy LLM Wiki)
 
 ```
