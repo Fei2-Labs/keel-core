@@ -2,8 +2,7 @@
 
 Model transports come from `fei2_agent_core.llm`. The backends below are thin adapters
 from Keel's message/tool shape (OpenAI-style messages with a `tool_results` side list,
-`FakeResponse` back) onto an `LLMProvider`. Kiro ACP has no core equivalent and lives in
-`core.kiro_acp` behind the same protocol.
+`FakeResponse` back) onto an `LLMProvider`, Kiro ACP (`KiroAcpProvider`) included.
 """
 from __future__ import annotations
 
@@ -15,13 +14,13 @@ from dataclasses import dataclass, field
 from fei2_agent_core.llm import (
     AnthropicProvider,
     EchoProvider,
+    KiroAcpProvider,
+    KiroSessionError,
     LLMProvider,
     OpenAICompatibleProvider,
     ProviderRequest,
     ToolSpec,
 )
-
-from .kiro_acp import KiroAcpProvider, KiroSessionError
 
 REQUEST_TIMEOUT_SECONDS = 300
 NO_TOOL_OUTPUT = "(no output)"

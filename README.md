@@ -92,6 +92,9 @@ Detected automatically in priority order:
 3. **OpenAI** — set `OPENAI_API_KEY`
 4. **Echo** — test fallback (always available)
 
+All four come from `fei2-agent-core` (0.5 or later). Kiro never runs its own tools, and the `kiro-cli`
+process starts with a scrubbed environment: API keys, tokens and other secret-looking variables are not passed to it.
+
 ## Architecture
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full system diagram.
