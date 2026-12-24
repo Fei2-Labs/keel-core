@@ -15,9 +15,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 
-from fei2_agent_core.llm import AnthropicProvider, EchoProvider, LLMProvider, OpenAICompatibleProvider, ProviderRequest
-
-from core.kiro_acp import KiroAcpProvider
+from fei2_agent_core.llm import AnthropicProvider, EchoProvider, KiroAcpProvider, LLMProvider, OpenAICompatibleProvider, ProviderRequest
 from core.llm_client import DEFAULT_CONTEXT_BUDGET_TOKENS, estimate_tokens, AnthropicBackend, EchoBackend, KiroAcpBackend, OpenAIBackend, load_clients_from_env
 
 TOOLS = [{"type": "function", "function": {"name": "file_read", "description": "Read.", "parameters": {
@@ -49,7 +47,8 @@ FAKE_KIRO_ASKS = """#!/usr/bin/env python3
 import json, os, sys, time
 with open(os.environ["FAKE_KIRO_LOG"], "w") as log:
     agent = os.path.join(os.getcwd(), ".kiro", "agents", "keel-locked.json")
-    json.dump({"argv": sys.argv[1:], "cwd": os.getcwd(), "agent": json.load(open(agent)) if os.path.exists(agent) else None}, log)
+    json.dump({"argv": sys.argv[1:], "cwd": os.getcwd(), "agent": json.load(open(agent)) if os.path.exists(agent) else None,
+               "env": sorted(os.environ)}, log)
 
 def say(obj):
     print(json.dumps(obj), flush=True)
@@ -197,6 +196,14 @@ class KiroNeverRunsItsOwnToolsTests(unittest.TestCase):
         agent = launched["agent"]
         self.assertEqual((agent["tools"], agent["allowedTools"], agent["mcpServers"], agent["hooks"]), ([], [], {}, {}))
         self.assertTrue(launched["cwd"].startswith(tempfile.gettempdir()))  # not the user's workspace
+
+    def test_kiro_child_gets_no_host_secrets(self):
+        secrets = {"ANTHROPIC_API_KEY": "sk-a", "OPENAI_API_KEY": "sk-o", "KEEL_VAULT_KEY": "v", "GITHUB_TOKEN": "g"}
+        with patch.dict(os.environ, secrets):
+            self.ask("hello")
+        launched = json.loads(self.log.read_text())
+        self.assertFalse(set(secrets) & set(launched["env"]), launched["env"])
+        self.assertIn("PATH", launched["env"])
 
     def test_launch_args_never_contain_trust_all_for_any_model(self):
         for model in (None, "claude-sonnet-4"):
